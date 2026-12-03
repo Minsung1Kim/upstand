@@ -1,3 +1,4 @@
+import { auth } from '../firebase';
 import { io } from 'socket.io-client';
 
 class WebSocketService {
@@ -9,13 +10,18 @@ class WebSocketService {
     this.reconnectInterval = 1000;
   }
 
-  connect() {
-    const wsUrl = process.env.REACT_APP_WEBSOCKET_URL || 'http://localhost:5000';
+  connect(teamId, companyId) {
+    const wsUrl = import.meta.env.REACT_APP_WEBSOCKET_URL || import.meta.env.REACT_APP_API_BASE_URL?.replace(/\/api\/?$/, '') || (import.meta.env.DEV ? 'http://localhost:5000' : window.location.origin);
     
     console.log('🔌 Attempting to connect to WebSocket:', wsUrl);
     
     try {
       this.socket = io(wsUrl, {
+        auth: (done) => {
+          const user = auth.currentUser;
+          if (!user) return done({});
+          user.getIdToken().then(token => done({ token })).catch(() => done({}));
+        },
         // Try polling first, then upgrade to websocket if possible
         transports: ['polling', 'websocket'],
         upgrade: true,
@@ -28,22 +34,17 @@ class WebSocketService {
         // Additional Railway-specific options
         withCredentials: false,
         autoConnect: true,
-        // Ensure proper protocol handling
-        secure: wsUrl.startsWith('https://'),
-        // Handle CORS properly
-        extraHeaders: {
-          'Access-Control-Allow-Origin': '*'
-        }
+
       });
 
-      this.setupEventHandlers();
+      this.setupEventHandlers(teamId, companyId);
       
     } catch (error) {
       console.error('❌ WebSocket connection error:', error);
     }
   }
 
-  setupEventHandlers() {
+  setupEventHandlers(teamId, companyId) {
     if (!this.socket) return;
 
     this.socket.on('connect', () => {
@@ -53,20 +54,13 @@ class WebSocketService {
       this.reconnectAttempts = 0;
       
       // Test the connection
-      this.socket.emit('ping');
+      this.joinTeam(teamId, companyId);
     });
 
     this.socket.on('disconnect', (reason) => {
       console.log('🔌 WebSocket disconnected:', reason);
       this.isConnected = false;
       
-      if (reason === 'io server disconnect') {
-        // Server disconnected, manual reconnection needed
-        console.log('🔄 Server disconnected, attempting manual reconnection...');
-        setTimeout(() => {
-          this.socket.connect();
-        }, 1000);
-      }
     });
 
     this.socket.on('connect_error', (error) => {
@@ -81,16 +75,6 @@ class WebSocketService {
       this.isConnected = false;
       this.reconnectAttempts++;
       
-      if (this.reconnectAttempts >= this.maxReconnectAttempts) {
-        console.error('❌ Max reconnection attempts reached');
-        console.log('💡 Switching to polling mode...');
-        
-        // Try with polling only as fallback
-        this.socket.io.opts.transports = ['polling'];
-        setTimeout(() => {
-          this.socket.connect();
-        }, 2000);
-      }
     });
 
     this.socket.on('connected', (data) => {
@@ -103,7 +87,6 @@ class WebSocketService {
 
     // Real-time event handlers
     this.socket.on('standup_update', (data) => {
-      console.log('📊 Standup update received:', data);
       window.dispatchEvent(new CustomEvent('standupUpdate', { detail: data }));
     });
 
@@ -141,7 +124,9 @@ class WebSocketService {
   disconnect() {
     if (this.socket) {
       console.log('🔌 Manually disconnecting WebSocket');
+      this.socket.removeAllListeners();
       this.socket.disconnect();
+      this.socket = null;
       this.isConnected = false;
     }
   }

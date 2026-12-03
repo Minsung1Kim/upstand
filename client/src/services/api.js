@@ -8,7 +8,7 @@ import { auth } from '../firebase';
 
 // Create axios instance with base configuration
 const api = axios.create({
-  baseURL: process.env.REACT_APP_API_BASE_URL || 'http://localhost:5000/api',
+  baseURL: import.meta.env.REACT_APP_API_BASE_URL || (import.meta.env.DEV ? 'http://localhost:5000/api' : '/api'),
   headers: {
     'Content-Type': 'application/json',
   },
@@ -20,13 +20,14 @@ api.interceptors.request.use(
   async (config) => {
     const user = auth.currentUser;
     if (user) {
+      config.requestUserId = user.uid;
       const token = await user.getIdToken();
       config.headers.Authorization = `Bearer ${token}`;
       
       // Add company context if available
       const currentCompanyKey = `last_company_${user.uid}`;
       const currentCompanyId = localStorage.getItem(currentCompanyKey);
-      if (currentCompanyId) {
+      if (currentCompanyId && !config.headers['X-Company-ID']) {
         config.headers['X-Company-ID'] = currentCompanyId;
       }
     }
@@ -41,7 +42,7 @@ api.interceptors.request.use(
 api.interceptors.response.use(
   (response) => response,
   (error) => {
-    if (error.response?.status === 401) {
+    if (error.response?.status === 401 && auth.currentUser?.uid && auth.currentUser.uid === error.config?.requestUserId) {
       // Handle unauthorized access
       auth.signOut();
       window.location.href = '/login';
@@ -60,10 +61,8 @@ export const resolveBlockerById = (id) =>
 
 // Sprint APIs
 export const getSprintProgress = (teamId) =>
-  api.get(`/api/sprint/progress`, { params: { team_id: teamId } });
+  api.get(`/sprint/progress`, { params: { team_id: teamId } });
 
 export const getSprintBurndown = (teamId) =>
-  api.get(`/api/sprint/burndown`, { params: { team_id: teamId } });
+  api.get(`/sprint/burndown`, { params: { team_id: teamId } });
 
-export const seedDemoSprint = (teamId) =>
-  api.post(`/api/sprint/seed-demo`, { team_id: teamId });

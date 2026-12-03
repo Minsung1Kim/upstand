@@ -136,6 +136,14 @@ dist
 .pnp.*
 
 
-# Add to .gitignore
-echo "server/firebase-service-account.json" >> .gitignore
-echo "*.json" >> server/.gitignore
+server/firebase-service-account.json
+**/*serviceAccountKey*.json
+.env
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+venv/
+
+client/build/
+.ruff_cache/

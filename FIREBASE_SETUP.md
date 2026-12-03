@@ -40,7 +40,7 @@ REACT_APP_FIREBASE_MESSAGING_SENDER_ID=123456789
 REACT_APP_FIREBASE_APP_ID=1:123456789:web:abcdef
 
 # Backend API URL (for local development)
-REACT_APP_API_URL=http://localhost:5000/api
+REACT_APP_API_BASE_URL=http://localhost:5000/api
 ```
 
 ### 4. Enable Google Sign-In in Firebase
@@ -85,13 +85,3 @@ npm start
 1. The debug panel should show ✓ for all Firebase config items
 2. Browser console should show "Firebase initialized successfully"
 3. Google sign-in should open popup with Google login form
-
-## Demo Account Alternative
-
-If you can't set up Google sign-in right now, you can:
-
-1. Click "Sign up here" on login page
-2. Create a regular account with any email
-3. Use that account for testing
-
-The demo account (`demo@upstand.dev`) needs to be created manually in Firebase Console → Authentication → Users → Add User.

@@ -9,14 +9,14 @@ OPENAI_API_KEY=your_openai_api_key_here
 FIREBASE_SERVICE_ACCOUNT_KEY=./firebase-service-account.json
 
 # Flask Configuration
-FLASK_SECRET_KEY=your_secret_key_here
+SECRET_KEY=your_secret_key_here
 FLASK_ENV=development
 FLASK_DEBUG=True
 
 # CORS Origins (comma-separated)
-CORS_ORIGINS=http://localhost:3000,https://your-app.vercel.app
+ALLOWED_ORIGINS=http://localhost:3000,https://your-app.vercel.app
 
----
+# Client configuration
 
 # client/.env.example
 # React Frontend Environment Variables
@@ -31,7 +31,7 @@ REACT_APP_FIREBASE_MESSAGING_SENDER_ID=your_sender_id
 REACT_APP_FIREBASE_APP_ID=your_app_id
 
 # Backend API URL
-REACT_APP_API_URL=http://localhost:5000/api
+REACT_APP_API_BASE_URL=http://localhost:5000/api
 
 # Optional: Analytics
 REACT_APP_FIREBASE_MEASUREMENT_ID=G-XXXXXXXXXX

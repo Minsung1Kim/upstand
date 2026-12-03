@@ -18,7 +18,7 @@ os.chdir(server_dir)
 # Set default environment variables
 os.environ.setdefault('FLASK_DEBUG', 'True')
 os.environ.setdefault('PORT', '5000')
-os.environ.setdefault('HOST', '0.0.0.0')
+os.environ.setdefault('HOST', '127.0.0.1')
 
 print("Starting Upstand Server...")
 print(f"Working directory: {os.getcwd()}")
@@ -32,7 +32,7 @@ try:
     # Get configuration
     debug_mode = os.getenv('FLASK_DEBUG', 'True').lower() == 'true'
     port = int(os.getenv('PORT', 5000))
-    host = os.getenv('HOST', '0.0.0.0')
+    host = os.getenv('HOST', '127.0.0.1')
     
     print(f"Server starting on http://{host}:{port}")
     

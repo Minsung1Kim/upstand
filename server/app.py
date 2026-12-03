@@ -4,20 +4,21 @@ import time
 import threading
 import traceback
 import statistics
+import secrets
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from collections import defaultdict, Counter
 
 
 # Flask imports
-from flask import Flask, jsonify, request, send_from_directory, current_app, make_response
+from flask import Flask, jsonify, request, session, send_from_directory, current_app, make_response
 from flask_cors import CORS
 from flask_socketio import SocketIO, emit, join_room, leave_room, disconnect
 
 # Firebase imports
 import firebase_admin
+from google.cloud.firestore_v1.base_query import FieldFilter
 from firebase_admin import credentials, firestore, auth
-from google.oauth2 import service_account
 
 # Third-party imports
 from dotenv import load_dotenv
@@ -28,31 +29,12 @@ load_dotenv()
 
 # Initialize Flask app
 app = Flask(__name__)
-app.config['SECRET_KEY'] = os.getenv('SECRET_KEY', 'dev-secret-key-12345')
+app.config['SECRET_KEY'] = os.getenv('SECRET_KEY', secrets.token_hex(32))
 
-# Get allowed origins from environment with fallback to hardcoded values
-env_origins = os.getenv('ALLOWED_ORIGINS', '')
-if env_origins:
-    allowed_origins = [origin.strip() for origin in env_origins.split(',')]
-else:
-    allowed_origins = ['http://localhost:3000']
-
-# Add common deployment URLs
-# Get allowed origins from environment with fallback to hardcoded values
-allowed_origins_env = os.getenv('ALLOWED_ORIGINS', '')
-if allowed_origins_env:
-    allowed_origins = [origin.strip() for origin in allowed_origins_env.split(',')]
-else:
-    # Hardcoded fallback for production
-    allowed_origins = [
-        'http://localhost:3000',
-        'https://upstand-omega.vercel.app',
-        'https://upstand-git-main-minsung1kims-projects.vercel.app',
-        'https://upstand-cytbctct3-minsung1kims-projects.vercel.app'
-    ]
-
-print(f"ALLOWED_ORIGINS env var: {os.getenv('ALLOWED_ORIGINS')}")
-print(f"Final allowed_origins: {allowed_origins}")
+allowed_origins = [
+    origin.strip() for origin in os.getenv('ALLOWED_ORIGINS', 'http://localhost:3000').split(',')
+    if origin.strip()
+]
 
 CORS(app, 
      origins=allowed_origins,
@@ -64,8 +46,8 @@ CORS(app,
 
 socketio = SocketIO(app,
                    cors_allowed_origins=allowed_origins,
-                   logger=True,
-                   engineio_logger=True,
+                   logger=False,
+                   engineio_logger=False,
                    ping_timeout=60,
                    ping_interval=25,
                    async_mode='threading',
@@ -75,6 +57,10 @@ socketio = SocketIO(app,
 db = None
 
 # --- Sprint helpers ---
+def utc_now():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
 def _date(y, m, d):
     return datetime(y, m, d)
 
@@ -89,43 +75,6 @@ def get_company_id():
     if not company_id:
         return jsonify({'error': 'Company ID required'}), 400
     return company_id
-
-def init_firestore():
-    """Initialize Firestore with proper error handling"""
-    global db
-    try:
-        # Try to get service account key from environment variable
-        service_account_key = os.getenv('FIREBASE_SERVICE_ACCOUNT_KEY')
-        
-        if service_account_key:
-            # If it's a file path
-            if service_account_key.startswith('./') or service_account_key.startswith('/'):
-                credentials_obj = service_account.Credentials.from_service_account_file(service_account_key)
-                db = firestore.Client(credentials=credentials_obj)
-                print("✅ Firestore initialized successfully with service account file")
-            else:
-                # If it's JSON string
-                service_account_info = json.loads(service_account_key)
-                credentials_obj = service_account.Credentials.from_service_account_info(service_account_info)
-                db = firestore.Client(credentials=credentials_obj)
-                print("✅ Firestore initialized successfully with service account JSON")
-        else:
-            print("❌ No Firebase service account key found in environment")
-            db = None
-            return False
-            
-        # Test the connection
-        test_collection = db.collection('test')
-        test_doc = test_collection.document('connection_test')
-        test_doc.set({'test': True, 'timestamp': datetime.utcnow()})
-        print("✅ Firestore connection test successful")
-        
-        return True
-    except Exception as e:
-        print(f"❌ Failed to initialize Firestore: {str(e)}")
-        traceback.print_exc()
-        db = None
-        return False
 
 @app.before_request
 def handle_preflight():
@@ -158,11 +107,26 @@ if firebase_key:
     except Exception as e:
         print(f"❌ Firebase Admin SDK initialization error: {e}")
 
+elif (os.getenv('GCLOUD_PROJECT', '').startswith('demo-')
+      and os.getenv('FIRESTORE_EMULATOR_HOST', '').startswith('127.0.0.1:')
+      and os.getenv('FIREBASE_AUTH_EMULATOR_HOST', '').startswith('127.0.0.1:')):
+    from google.auth.credentials import AnonymousCredentials
+    class EmulatorCredentials(credentials.Base):
+        def get_credential(self):
+            return AnonymousCredentials()
+    firebase_admin.initialize_app(EmulatorCredentials(), {'projectId': os.environ['GCLOUD_PROJECT']})
+
 # Initialize Firestore
-firestore_initialized = init_firestore()
+try:
+    firebase_admin.get_app()
+except ValueError:
+    db = None
+else:
+    db = firestore.client()
 
 # Initialize OpenAI
-openai.api_key = os.getenv('OPENAI_API_KEY')
+def ai_enabled():
+    return os.getenv('ENABLE_TEAM_AI', '').lower() == 'true' and bool(os.getenv('OPENAI_API_KEY'))
 
 def track_user_action(action, metadata=None, team_id=None):
     """Track user actions for analytics"""
@@ -179,20 +143,88 @@ def track_user_action(action, metadata=None, team_id=None):
             'company_id': company_id,
             'team_id': team_id,
             'action': action,
-            'metadata': metadata or {},
-            'timestamp': datetime.utcnow().isoformat(),
-            'user_agent': request.headers.get('User-Agent', ''),
-            'ip_address': request.remote_addr
+            'timestamp': utc_now().isoformat(),
+
         }
         
         # Store in Firestore
         db.collection('user_analytics').add(analytics_data)
         
-        print(f"Tracked action: {action} for user {user_id}")
+
         
     except Exception as e:
         print(f"Error tracking user action: {str(e)}")
         # Don't fail the main request if analytics fails
+
+def read_record(collection, record_id):
+    if not isinstance(record_id, str) or not record_id or '/' in record_id:
+        return {}
+    return db.collection(collection).document(record_id).get().to_dict() or {}
+
+
+def authorize_workspace():
+    if db is None:
+        return jsonify({'error': 'Database unavailable'}), 503
+    if request.endpoint in ('list_companies', 'create_company', 'join_company'):
+        return
+    company_id = request.company_id
+    uid = request.user_id
+    if request.endpoint in ('create_team', 'available_teams', 'join_team'):
+        if uid not in read_record('companies', company_id).get('members', []):
+            return jsonify({'error': 'Company membership required'}), 403
+        return
+    if request.endpoint == 'get_teams':
+        # The list query filters by both company and authenticated member.
+        return
+    route = request.view_args or {}
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({'error': 'Expected a JSON object'}), 400
+    if 'task_id' in route:
+        task = read_record('tasks', route['task_id'])
+        request.task_collection = 'tasks'
+        if not task:
+            task = read_record('sprint_tasks', route['task_id'])
+            request.task_collection = 'sprint_tasks'
+        sprint_id = task.get('sprint_id')
+        sprint = read_record('sprints', sprint_id)
+        team_id = sprint.get('team_id')
+    elif 'sprint_id' in route or request.endpoint == 'save_task':
+        sprint_id = route.get('sprint_id') or body.get('sprint_id')
+        sprint = read_record('sprints', sprint_id)
+        team_id = sprint.get('team_id')
+    elif 'blocker_id' in route:
+        blocker_id = route['blocker_id']
+        if request.endpoint in ('resolve_standup_blocker', 'escalate_legacy_blocker'):
+            team_id = read_record('standups', blocker_id.split('_')[0]).get('team_id')
+        else:
+            team_id = read_record('blockers', blocker_id).get('team_id')
+    else:
+        team_id = route.get('team_id') or (request.args.get('team_id') if request.method == 'GET' else body.get('team_id'))
+    team = read_record('teams', team_id)
+    if team.get('company_id') != company_id or uid not in team.get('members', []):
+        return jsonify({'error': 'Team membership required'}), 403
+    if request.endpoint == 'save_task' and sprint.get('status') == 'completed':
+        return jsonify(error='Completed sprint tasks are read-only'), 409
+    if request.endpoint == 'save_task' and request.method != 'DELETE':
+        if ('status' in body and body['status'] not in ('todo', 'in_progress', 'done')) or (
+            'estimate' in body and (type(body['estimate']) is not int or not 0 <= body['estimate'] <= 1000)
+        ) or ('title' in body and (not isinstance(body['title'], str) or not body['title'].strip())):
+            return jsonify(error='Invalid task title, status or estimate'), 400
+    if request.endpoint in ('create_sprint', 'change_sprint', 'start_sprint', 'complete_sprint') or (request.endpoint == 'save_task' and request.method == 'DELETE'):
+        if uid != team.get('owner_id') and team.get('member_roles', {}).get(uid) not in ('MANAGER', 'OWNER'):
+            return jsonify(error='Team manager access required'), 403
+    if request.endpoint in ('update_member_role', 'update_team_member_role'):
+        target = route.get('member_id') or body.get('member_id')
+        if uid != team.get('owner_id') or target == uid or target not in team['members']:
+            return jsonify({'error': 'Only the owner can change another member’s role'}), 403
+        if body.get('role') not in ('MANAGER', 'DEVELOPER'):
+            return jsonify({'error': 'Invalid team role'}), 400
+    if request.endpoint == 'add_team_member':
+        role = body.get('role', 'DEVELOPER')
+        if role not in ('MANAGER', 'DEVELOPER') or (role == 'MANAGER' and uid != team.get('owner_id')):
+            return jsonify({'error': 'Role assignment denied'}), 403
+
 
 def require_auth(f):
     """Authentication decorator for protected routes"""
@@ -210,7 +242,10 @@ def require_auth(f):
             request.user_email = decoded_token.get('email', '')
             request.company_id = request.headers.get('X-Company-ID', 'default')
         except Exception as e:
-            return jsonify({'error': 'Invalid authorization token', 'details': str(e)}), 401
+            return jsonify({'error': 'Invalid authorization token'}), 401
+        failure = authorize_workspace()
+        if failure is not None:
+            return failure
         return f(*args, **kwargs)
     return decorated_function
 
@@ -274,47 +309,16 @@ def _blocker_doc(team_id, user_id, user_email, text, severity="medium"):
 
 # Add new API endpoints for enhanced blocker management:
 
-@app.route('/api/blockers/<blocker_id>/priority', methods=['PUT'])
-@require_auth
-def update_blocker_priority():
-    """Update blocker priority"""
-    try:
-        blocker_id = request.view_args['blocker_id']
-        data = request.get_json()
-        new_priority = data.get('priority')
-        
-        if new_priority not in ['high', 'medium', 'low']:
-            return jsonify({'error': 'Invalid priority'}), 400
-        
-        # Update the blocker priority in your database
-        # For now, we'll track this in a separate collection
-        priority_update = {
-            'blocker_id': blocker_id,
-            'new_priority': new_priority,
-            'updated_by': request.user_email,
-            'updated_at': datetime.utcnow().isoformat(),
-            'company_id': request.company_id
-        }
-        
-        db.collection('blocker_updates').add(priority_update)
-        
-        return jsonify({'success': True, 'message': 'Priority updated'})
-        
-    except Exception as e:
-        print(f"Error updating blocker priority: {e}")
-        return jsonify({'success': False, 'error': 'Failed to update priority'}), 500
-
 @app.route('/api/blockers/<blocker_id>/analyze', methods=['POST'])
 @require_auth
-def analyze_blocker_with_ai():
+def analyze_blocker_with_ai(blocker_id):
     """Analyze a specific blocker with AI"""
     try:
-        blocker_id = request.view_args['blocker_id']
-        data = request.get_json()
+        data = read_record('blockers', blocker_id)
         context = data.get('context', '')
         keyword = data.get('keyword', '')
         
-        if not os.getenv('OPENAI_API_KEY'):
+        if not ai_enabled():
             return jsonify({'error': 'AI analysis not available'}), 503
         
         from openai import OpenAI
@@ -342,7 +346,7 @@ def analyze_blocker_with_ai():
         """
         
         response = client.chat.completions.create(
-            model="gpt-3.5-turbo",
+            model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
             messages=[{"role": "user", "content": prompt}],
             max_tokens=300,
             temperature=0.3
@@ -359,16 +363,11 @@ def analyze_blocker_with_ai():
         import json
         analysis = json.loads(ai_result)
         
-        # Store the analysis
-        ai_analysis_doc = {
-            'blocker_id': blocker_id,
-            'analysis': analysis,
-            'analyzed_by': 'ai',
-            'analyzed_at': datetime.utcnow().isoformat(),
-            'company_id': request.company_id
-        }
-        
-        db.collection('blocker_ai_analyses').add(ai_analysis_doc)
+        if (not isinstance(analysis, dict) or not isinstance(analysis.get('analysis'), str)
+                or not isinstance(analysis.get('suggestions'), list)
+                or not all(isinstance(item, str) for item in analysis['suggestions'])):
+            return jsonify(error='AI service returned an invalid analysis'), 502
+        db.collection('blockers').document(blocker_id).update({'ai_analysis': analysis.get('analysis', ''), 'ai_suggestions': analysis.get('suggestions', [])})
         
         return jsonify({
             'success': True,
@@ -439,7 +438,7 @@ def analyze_sentiment(text):
 def generate_team_summary(standups, team_info=None):
     """Generate AI-powered team summary using OpenAI"""
     try:
-        if not standups or not os.getenv('OPENAI_API_KEY'):
+        if not standups or not ai_enabled():
             return "Team summary unavailable"
         
         # Import OpenAI with new API format
@@ -476,7 +475,7 @@ def generate_team_summary(standups, team_info=None):
         
         # Updated OpenAI API call format (v1.0+)
         response = client.chat.completions.create(  # ✅ NEW FORMAT
-            model="gpt-3.5-turbo",
+            model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
             messages=[{"role": "user", "content": prompt}],
             max_tokens=150,
             temperature=0.3
@@ -488,20 +487,46 @@ def generate_team_summary(standups, team_info=None):
         print(f"Error generating team summary: {e}")
         return f"Team completed {len(standups)} standups today. Check individual updates for details."
     
+_connected_users = {}
+_connections_lock = threading.Lock()
+
+
+def revoke_sockets(user_ids):
+    with _connections_lock:
+        sessions = [sid for sid, uid in _connected_users.items() if uid in user_ids]
+    for sid in sessions:
+        socketio.server.disconnect(sid, namespace='/')
+
+
 @socketio.on('connect')
-def handle_connect(auth):
-    print(f'Client connected: {request.sid}')
+def handle_connect(auth_data=None):
+    try:
+        token = (auth_data or {}).get('token')
+        session['socket_uid'] = auth.verify_id_token(token)['uid']
+    except Exception:
+        return False
+    with _connections_lock:
+        _connected_users[request.sid] = session['socket_uid']
     emit('connection_response', {'status': 'Connected to Upstand server'})
 
 @socketio.on('disconnect')
-def handle_disconnect():
-    print(f'Client disconnected: {request.sid}')
+def handle_disconnect(reason=None):
+    with _connections_lock:
+        _connected_users.pop(request.sid, None)
+
+def socket_member(collection, document_id):
+    if db is None or not isinstance(document_id, str) or not document_id or '/' in document_id:
+        return {}
+    doc = db.collection(collection).document(document_id).get().to_dict() or {}
+    uid = session.get('socket_uid')
+    return doc if uid in doc.get('members', []) else {}
+
 
 @socketio.on('join_team')
 def handle_join_team(data):
     team_id = data.get('team_id')
     company_id = data.get('company_id', 'default')
-    if team_id and company_id:
+    if company_id and socket_member('teams', team_id).get('company_id') == company_id:
         room = f"team_{company_id}_{team_id}"
         join_room(room)
         print(f"Client {request.sid} joined team room: {room}")
@@ -520,6 +545,8 @@ def handle_leave_team(data):
 @socketio.on('join_analytics')
 def handle_join_analytics(data):
     company_id = data.get('company_id', 'default')
+    if not socket_member('companies', company_id):
+        return
     room = f"analytics_{company_id}"
     join_room(room)
     emit('status', {'msg': f'Joined analytics room for company {company_id}'})
@@ -527,7 +554,10 @@ def handle_join_analytics(data):
 @socketio.on('join_sprint')
 def handle_join_sprint(data):
     sprint_id = data.get('sprint_id')
-    if sprint_id:
+    if not isinstance(sprint_id, str) or not sprint_id or '/' in sprint_id or db is None:
+        return
+    sprint = db.collection('sprints').document(sprint_id).get().to_dict() or {}
+    if socket_member('teams', sprint.get('team_id')):
         join_room(f'sprint_{sprint_id}')
         emit('status', {'msg': f'Joined sprint {sprint_id}'})
 
@@ -540,7 +570,7 @@ def handle_leave_sprint(data):
 
 @socketio.on('ping')
 def handle_ping():
-    emit('pong', {'timestamp': datetime.utcnow().isoformat()})
+    emit('pong', {'timestamp': utc_now().isoformat()})
 
 # ===== HEALTH AND UTILITY ROUTES =====
 @app.route('/health', methods=['GET'])
@@ -549,45 +579,15 @@ def railway_health():
 
 @app.route('/api/health', methods=['GET'])
 def api_health():
-    firebase_status = 'connected' if db is not None else 'disconnected'
-    openai_status = 'configured' if os.getenv('OPENAI_API_KEY') else 'not configured'
-    return jsonify({
-        'status': 'healthy' if firebase_status == 'connected' else 'degraded',
-        'timestamp': datetime.utcnow().isoformat(),
-        'services': {
-            'firebase': firebase_status,
-            'openai': openai_status,
-            'websocket': 'enabled',
-            'analytics': 'enabled'
-        }
-    })
+    try:
+        if db is None:
+            raise RuntimeError('Database unavailable')
+        db.collection('health').document('readiness').get(timeout=3, retry=None)
+    except Exception:
+        return jsonify(status='degraded'), 503
+    return jsonify(status='healthy')
 
-@app.route('/debug/routes', methods=['GET'])
-def list_routes():
-    """Debug endpoint to list all available routes"""
-    routes = []
-    for rule in app.url_map.iter_rules():
-        routes.append({
-            'endpoint': rule.endpoint,
-            'methods': list(rule.methods),
-            'rule': str(rule)
-        })
-    return jsonify({'routes': routes, 'total': len(routes)})
 
-@app.route('/api/test', methods=['GET'])
-def test_endpoint():
-    """Simple test endpoint to verify API is working"""
-    return jsonify({'message': 'API is working', 'timestamp': datetime.utcnow().isoformat()})
-
-@app.route('/cors-test', methods=['GET', 'OPTIONS'])
-def cors_test():
-    return jsonify({
-        'message': 'CORS test successful',
-        'allowed_origins': allowed_origins,
-        'request_origin': request.headers.get('Origin', 'No origin header')
-    })
-
-# ===== TEAMS ROUTES =====
 @app.route('/api/teams', methods=['GET'])
 @require_auth
 def get_teams():
@@ -604,7 +604,7 @@ def get_teams():
         
         # Query teams where user is a member and belongs to current company
         teams_ref = db.collection('teams')
-        query = teams_ref.where('members', 'array_contains', user_id).where('company_id', '==', company_id)
+        query = teams_ref.where(filter=FieldFilter('members', 'array_contains', user_id)).where(filter=FieldFilter('company_id', '==', company_id))
         teams = query.stream()
         
         team_list = []
@@ -654,6 +654,19 @@ def get_teams():
             'error': 'Failed to fetch teams'
         }), 500
 
+@app.route('/api/teams/available', methods=['GET'])
+@require_auth
+def available_teams():
+    docs = db.collection('teams').where(filter=FieldFilter('company_id', '==', request.company_id)).stream()
+    teams = []
+    for doc in docs:
+        team = doc.to_dict()
+        members = team.get('members', [])
+        if request.user_id not in members:
+            teams.append({'id': doc.id, 'name': team.get('name'), 'member_count': len(members)})
+    return jsonify({'teams': teams})
+
+
 @app.route('/api/teams', methods=['POST'])
 @require_auth
 def create_team():
@@ -683,8 +696,8 @@ def create_team():
             'member_roles': {
                 user_id: 'OWNER'
             },
-            'created_at': datetime.utcnow().isoformat(),
-            'updated_at': datetime.utcnow().isoformat()
+            'created_at': utc_now().isoformat(),
+            'updated_at': utc_now().isoformat()
         }
         
         # Add to Firestore
@@ -715,6 +728,45 @@ def create_team():
             'error': 'Failed to create team'
         }), 500
 
+def company_summary(doc):
+    company = doc.to_dict()
+    role = company.get('member_roles', {}).get(request.user_id, 'MEMBER')
+    return {'id': doc.id, 'name': company.get('name', doc.id), 'role': role,
+            'code': company.get('invite_code') if role == 'OWNER' else None}
+
+
+@app.route('/api/companies', methods=['GET'])
+@require_auth
+def list_companies():
+    if db is None:
+        return jsonify({'error': 'Database unavailable'}), 503
+    docs = db.collection('companies').where(filter=FieldFilter('members', 'array_contains', request.user_id)).stream()
+    companies = {doc.id: company_summary(doc) for doc in docs}
+    # Older clients created teams under company codes without creating company records.
+    teams = db.collection('teams').where(filter=FieldFilter('members', 'array_contains', request.user_id)).stream()
+    for team in teams:
+        company_id = team.to_dict().get('company_id')
+        if company_id and company_id not in companies:
+            companies[company_id] = {'id': company_id, 'name': company_id, 'role': 'MEMBER'}
+    return jsonify({'companies': list(companies.values())})
+
+
+@app.route('/api/companies/join', methods=['POST'])
+@require_auth
+def join_company():
+    if db is None:
+        return jsonify({'error': 'Database unavailable'}), 503
+    code = (request.get_json(silent=True) or {}).get('code')
+    if not isinstance(code, str) or not code.strip():
+        return jsonify({'error': 'Enter a company invite code'}), 400
+    matches = db.collection('companies').where(filter=FieldFilter('invite_code', '==', code.strip())).limit(1).get()
+    if not matches:
+        return jsonify({'error': 'Company invite code was not found'}), 404
+    company = matches[0]
+    company.reference.update({'members': firestore.ArrayUnion([request.user_id])})
+    return jsonify({'company': company_summary(company)})
+
+
 @app.route('/api/companies', methods=['POST'])
 @require_auth
 def create_company():
@@ -741,25 +793,28 @@ def create_company():
             'owner_id': user_id,
             'members': [user_id],
             'member_roles': {user_id: 'OWNER'},
-            'member_joined': {user_id: datetime.utcnow().isoformat()},
-            'created_at': datetime.utcnow().isoformat(),
-            'updated_at': datetime.utcnow().isoformat()
+            'member_joined': {user_id: utc_now().isoformat()},
+            'created_at': utc_now().isoformat(),
+            'updated_at': utc_now().isoformat()
         }
         
         # Create company
-        company_ref = db.collection('companies').add(company_data)
-        company_id = company_ref[1].id
+        company_ref = db.collection('companies').document()
+        company_id = company_ref.id
         
         # Create user-company relationship  
         user_company_data = {
             'user_id': user_id,
             'company_id': company_id,
             'role': 'OWNER', 
-            'joined_at': datetime.utcnow().isoformat(),
+            'joined_at': utc_now().isoformat(),
             'status': 'active'
         }
         
-        db.collection('user_companies').add(user_company_data)
+        batch = db.batch()
+        batch.set(company_ref, company_data)
+        batch.set(db.collection('user_companies').document(), user_company_data)
+        batch.commit()
         
         track_user_action('create_company', {'company_id': company_id})
         
@@ -769,7 +824,8 @@ def create_company():
                 'id': company_id,
                 'name': company_name,
                 'role': 'OWNER',
-                'invite_code': invite_code
+                'invite_code': invite_code,
+                'code': invite_code
             }
         })
         
@@ -869,7 +925,8 @@ def delete_team(team_id):
             }), 403
         
         # Delete the team
-        team_ref.delete()
+        archive_record(team_ref)
+        revoke_sockets(team_data.get('members', []))
         
         track_user_action('delete_team', {'team_id': team_id})
         
@@ -886,6 +943,7 @@ def delete_team(team_id):
         }), 500
     
 # ===== STANDUP ROUTES =====
+@app.route('/api/submit-standup', methods=['POST'])
 @app.route('/api/standups', methods=['POST'])
 @require_auth
 def submit_standup():
@@ -905,20 +963,23 @@ def submit_standup():
         # Verify team belongs to current company
         team_ref = db.collection('teams').document(team_id)
         team_doc = team_ref.get()
-        if not team_doc.exists or team_doc.to_dict().get('company_id') != company_id:
+        if (not team_doc.exists or team_doc.to_dict().get('company_id') != company_id
+                or request.user_id not in team_doc.to_dict().get('members', [])):
             return jsonify({'error': 'Team not found or access denied'}), 403
 
-        today = datetime.utcnow().strftime('%Y-%m-%d')
+        today = utc_now().strftime('%Y-%m-%d')
 
         # Collect fields
         yesterday_text = data.get('yesterday', '') or ''
         today_text = data.get('today', '') or ''
         blockers_in = data.get('blockers', [])
         if isinstance(blockers_in, str):
-            blockers_in = [blockers_in]
+            blockers_in = blockers_in.splitlines()
+        if not isinstance(blockers_in, list) or not all(isinstance(item, str) for item in blockers_in):
+            return jsonify({'error': 'Blockers must contain text'}), 400
         # Analyze text for insights
         blocker_keywords = detect_blockers(blockers_in)
-        blocker_analysis = {"has_blockers": bool(blocker_keywords), "keywords": blocker_keywords}
+        blocker_analysis = {"has_blockers": any(item.strip() for item in blockers_in), "keywords": blocker_keywords}
         sentiment_analysis = analyze_sentiment(f"{yesterday_text} {today_text}")
 
         standup_data = {
@@ -934,96 +995,62 @@ def submit_standup():
             'blocker_analysis': blocker_analysis,
             'mood': data.get('mood', 5),
             'sentiment_analysis': sentiment_analysis,
-            'created_at': datetime.utcnow().isoformat(),
+            'created_at': utc_now().isoformat(),
         }
 
-        # Save to Firestore
-        db.collection('standups').add(standup_data)
-
-        # Create a Blocker doc per non-empty entry (best-effort)
+        # Store the update and all of its blockers in one commit.
+        batch = db.batch()
+        batch.set(db.collection('standups').document(), standup_data)
         created_ids = []
+        for text in blockers_in:
+            blocker = _blocker_doc(team_id, user_id, user_email, text)
+            if blocker:
+                ref = db.collection('blockers').document()
+                batch.set(ref, {**blocker, 'company_id': company_id})
+                created_ids.append(ref.id)
+        batch.commit()
+
+        team_summary = None
+        standup_entries = []
         try:
-            batch = db.batch()
-            for raw in blockers_in:
-                text = (raw or '').strip()
-                if not text:
-                    continue
-                doc = _blocker_doc(team_id=team_id, user_id=user_id, user_email=user_email, text=text, severity='medium')
-                if doc:
-                    ref = db.collection('blockers').document()
-                    batch.set(ref, doc)
-                    created_ids.append(ref.id)
-            if created_ids:
-                batch.commit()
-                app.logger.info(f"[blockers] created={len(created_ids)} team_id={team_id} ids={created_ids}")
-        except Exception as e:
-            app.logger.warning(f"Blocker creation failed but standup saved: {e}")
+            room = f"team_{company_id}_{team_id}"
+            socketio.emit(
+                'standup_update',
+                {
+                    'type': 'new_standup',
+                    'standup': standup_data,
+                },
+                room=room,
+            )
 
-        # Also support array-based blockers in payload (one doc per entry)
-        try:
-            body = request.get_json(force=True, silent=True) or {}
-            blockers_in = body.get('blockers', [])
-            if isinstance(blockers_in, str):
-                lines = [ln.strip() for ln in blockers_in.split('\n')]
-                blockers_in = [ln for ln in lines if ln]
+            # Get all today's standups for team summary
+            today_standups = (
+                db.collection('standups')
+                .where(filter=FieldFilter('team_id', '==', team_id))
+                .where(filter=FieldFilter('company_id', '==', company_id))
+                .where(filter=FieldFilter('date', '==', today))
+                .get()
+            )
 
-            if isinstance(blockers_in, list) and blockers_in:
-                batch = db.batch()
-                created = 0
-                for raw in blockers_in:
-                    doc = _blocker_doc(
-                        team_id=team_id,
-                        user_id=user_id,
-                        user_email=user_email,
-                        text=raw,
-                        severity='medium',
-                    )
-                    if not doc:
-                        continue
-                    ref = db.collection('blockers').document()
-                    batch.set(ref, doc)
-                    created += 1
-                if created:
-                    batch.commit()
-        except Exception as e:
-            app.logger.warning(f"Blocker creation failed but standup saved: {e}")
+            standup_entries = [doc.to_dict() for doc in today_standups]
+            try:
+                team_summary = generate_team_summary(standup_entries) if ai_enabled() else None
+            except Exception as e:
+                app.logger.warning(f"AI summary skipped: {e}")
+                team_summary = None
 
-        room = f"team_{company_id}_{team_id}"
-        socketio.emit(
-            'standup_update',
-            {
-                'type': 'new_standup',
-                'standup': standup_data,
-            },
-            room=room,
-        )
-
-        # Get all today's standups for team summary
-        today_standups = (
-            db.collection('standups')
-            .where('team_id', '==', team_id)
-            .where('company_id', '==', company_id)
-            .where('date', '==', today)
-            .get()
-        )
-
-        standup_entries = [doc.to_dict() for doc in today_standups]
-        try:
-            team_summary = generate_team_summary(standup_entries)
-        except Exception as e:
-            app.logger.warning(f"AI summary skipped: {e}")
-            team_summary = None
-
-        socketio.emit(
-            'standup_submitted',
-            {
-                'user_email': user_email,
-                'team_id': team_id,
-                'sentiment': sentiment_analysis,
-                'has_blockers': blocker_analysis.get('has_blockers', False),
-            },
-            room=f"team_{company_id}_{team_id}",
-        )
+            socketio.emit(
+                'standup_submitted',
+                {
+                    'user_email': user_email,
+                    'team_id': team_id,
+                    'sentiment': sentiment_analysis,
+                    'has_blockers': blocker_analysis.get('has_blockers', False),
+                },
+                room=f"team_{company_id}_{team_id}",
+            )
+        except Exception:
+            app.logger.warning('Post-submission notification or summary failed')
 
         resp = {
             'success': True,
@@ -1040,7 +1067,7 @@ def submit_standup():
     except Exception as e:
         print(f"Error submitting standup: {e}")
         traceback.print_exc()
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': 'Unable to complete request'}), 500
 
 @app.route('/api/standups', methods=['GET'])
 @require_auth
@@ -1056,13 +1083,13 @@ def get_standups():
         track_user_action('view_standups', {'team_id': team_id}, team_id)
         
         # Get last 7 days of standups
-        end_date = datetime.utcnow()
+        end_date = utc_now()
         start_date = end_date - timedelta(days=7)
         
         standups_ref = db.collection('standups')
-        query = standups_ref.where('team_id', '==', team_id)\
-                          .where('company_id', '==', company_id)\
-                          .where('date', '>=', start_date.strftime('%Y-%m-%d'))\
+        query = standups_ref.where(filter=FieldFilter('team_id', '==', team_id))\
+                          .where(filter=FieldFilter('company_id', '==', company_id))\
+                          .where(filter=FieldFilter('date', '>=', start_date.strftime('%Y-%m-%d')))\
                           .order_by('date', direction=firestore.Query.DESCENDING)
         
         standups = list(query.stream())
@@ -1098,16 +1125,17 @@ def get_dashboard():
         # Verify team belongs to current company
         team_ref = db.collection('teams').document(team_id)
         team_doc = team_ref.get()
-        if not team_doc.exists or team_doc.to_dict().get('company_id') != company_id:
+        if (not team_doc.exists or team_doc.to_dict().get('company_id') != company_id
+                or request.user_id not in team_doc.to_dict().get('members', [])):
             return jsonify({'error': 'Team not found or access denied'}), 403
         
         # Get today's date
-        today = datetime.utcnow().strftime('%Y-%m-%d')
+        today = utc_now().strftime('%Y-%m-%d')
         
         # Get today's standups for the team in current company
-        team_standups = db.collection('standups').where('team_id', '==', team_id)\
-                         .where('company_id', '==', company_id)\
-                         .where('date', '==', today).get()
+        team_standups = db.collection('standups').where(filter=FieldFilter('team_id', '==', team_id))\
+                         .where(filter=FieldFilter('company_id', '==', company_id))\
+                         .where(filter=FieldFilter('date', '==', today)).get()
         
         standup_count = len(list(team_standups))
         
@@ -1130,20 +1158,6 @@ def get_dashboard():
                     'blockers': entry.get('blockers', '')
                 })
                 
-                # Collect enhanced blocker data
-                blocker_analysis = entry.get('blocker_analysis', {})
-                if blocker_analysis.get('has_blockers'):
-                    severity = blocker_analysis.get('severity', 'low')
-                    blocker_severity_counts[severity] += 1
-                    
-                    for blocker in blocker_analysis.get('blockers', []):
-                        active_blockers.append({
-                            'user': entry.get('user_email', 'Unknown'),
-                            'text': blocker.get('context', ''),
-                            'severity': blocker.get('severity', 'low'),
-                            'keyword': blocker.get('keyword', '')
-                        })
-                
                 # Collect sentiment data  
                 sentiment_analysis = entry.get('sentiment_analysis', {})
                 sentiment = sentiment_analysis.get('sentiment', 'neutral')
@@ -1152,8 +1166,15 @@ def get_dashboard():
                     sentiment_data[sentiment] += 1
             
             # Generate team summary
-            team_summary = generate_team_summary(standup_entries)
+            team_summary = generate_team_summary(standup_entries) if ai_enabled() else None
         
+        for doc in db.collection('blockers').where(filter=FieldFilter('team_id', '==', team_id)).where(filter=FieldFilter('status', '==', 'active')).stream():
+            item = doc.to_dict()
+            severity = item.get('severity', 'medium')
+            blocker_severity_counts[severity] = blocker_severity_counts.get(severity, 0) + 1
+            active_blockers.append({'user': item.get('user_email'), 'text': item.get('context'), 'severity': severity,
+                                    'keyword': item.get('keyword')})
+
         # Calculate sentiment percentages
         total_sentiments = sum(sentiment_data.values())
         sentiment_percentages = {}
@@ -1164,8 +1185,8 @@ def get_dashboard():
         recent_retros = []
         try:
             retros_ref = db.collection('retrospectives')
-            retros_query = retros_ref.where('team_id', '==', team_id)\
-                                   .where('company_id', '==', company_id)\
+            retros_query = retros_ref.where(filter=FieldFilter('team_id', '==', team_id))\
+                                   .where(filter=FieldFilter('company_id', '==', company_id))\
                                    .order_by('created_at', direction=firestore.Query.DESCENDING)\
                                    .limit(3)
             for retro in retros_query.stream():
@@ -1182,11 +1203,11 @@ def get_dashboard():
         # Get recent standups for history
         recent_standups = []
         try:
-            week_ago = (datetime.utcnow() - timedelta(days=7)).strftime('%Y-%m-%d')
+            week_ago = (utc_now() - timedelta(days=7)).strftime('%Y-%m-%d')
             recent_standups_query = db.collection('standups')\
-                                    .where('team_id', '==', team_id)\
-                                    .where('company_id', '==', company_id)\
-                                    .where('date', '>=', week_ago)\
+                                    .where(filter=FieldFilter('team_id', '==', team_id))\
+                                    .where(filter=FieldFilter('company_id', '==', company_id))\
+                                    .where(filter=FieldFilter('date', '>=', week_ago))\
                                     .order_by('date', direction=firestore.Query.DESCENDING)\
                                     .limit(10)
             
@@ -1212,9 +1233,9 @@ def get_dashboard():
         try:
             # Get last completed sprint for velocity
             sprints_ref = db.collection('sprints')
-            completed_sprints = sprints_ref.where('team_id', '==', team_id)\
-                                         .where('company_id', '==', company_id)\
-                                         .where('status', '==', 'completed')\
+            completed_sprints = sprints_ref.where(filter=FieldFilter('team_id', '==', team_id))\
+                                         .where(filter=FieldFilter('company_id', '==', company_id))\
+                                         .where(filter=FieldFilter('status', '==', 'completed'))\
                                          .order_by('completed_at', direction=firestore.Query.DESCENDING)\
                                          .limit(2).stream()
             
@@ -1237,10 +1258,10 @@ def get_dashboard():
                         velocity_data['trend'] = 'stable'
             
             # Get current week task completion
-            week_start = datetime.utcnow() - timedelta(days=7)
+            week_start = utc_now() - timedelta(days=7)
             week_tasks = db.collection('tasks')\
-                          .where('company_id', '==', company_id)\
-                          .where('created_at', '>=', week_start.strftime('%Y-%m-%d'))\
+                          .where(filter=FieldFilter('company_id', '==', company_id))\
+                          .where(filter=FieldFilter('created_at', '>=', week_start.strftime('%Y-%m-%d')))\
                           .stream()
             
             total_tasks = 0
@@ -1269,17 +1290,16 @@ def get_dashboard():
         active_sprint = None
         try:
             active_sprint_query = db.collection('sprints')\
-                                   .where('team_id', '==', team_id)\
-                                   .where('company_id', '==', company_id)\
-                                   .where('status', '==', 'active')\
+                                   .where(filter=FieldFilter('team_id', '==', team_id))\
+                                   .where(filter=FieldFilter('company_id', '==', company_id))\
+                                   .where(filter=FieldFilter('status', '==', 'active'))\
                                    .limit(1)
             
             for sprint in active_sprint_query.stream():
                 sprint_data = sprint.to_dict()
                 
                 # Get tasks for progress calculation
-                tasks_query = db.collection('tasks').where('sprint_id', '==', sprint.id)
-                tasks = list(tasks_query.stream())
+                tasks = sprint_tasks(sprint.id)
                 
                 total_tasks = len(tasks)
                 completed_tasks = sum(1 for task in tasks if task.to_dict().get('status') == 'done')
@@ -1351,8 +1371,8 @@ def get_sprints():
         track_user_action('view_sprints', {'team_id': team_id}, team_id)
         
         sprints_ref = db.collection('sprints')
-        query = sprints_ref.where('team_id', '==', team_id).where('company_id', '==', company_id)
-        sprints = query.stream()
+        query = sprints_ref.where(filter=FieldFilter('team_id', '==', team_id))
+        sprints = (doc for doc in query.stream() if doc.to_dict().get('company_id', company_id) == company_id)
         
         sprint_list = []
         for sprint in sprints:
@@ -1361,8 +1381,7 @@ def get_sprints():
             
             # Get tasks for this sprint
             tasks_ref = db.collection('tasks')
-            tasks_query = tasks_ref.where('sprint_id', '==', sprint.id)
-            tasks = list(tasks_query.stream())
+            tasks = sprint_tasks(sprint.id)
             sprint_data['tasks'] = []
             
             # Calculate sprint metrics
@@ -1376,7 +1395,7 @@ def get_sprints():
                 sprint_data['tasks'].append(task_data)
                 
                 # Track task metrics
-                story_points = task_data.get('estimate', 1)
+                story_points = task_points(task_data)
                 status = task_data.get('status', 'todo')
                 
                 total_story_points += story_points
@@ -1400,7 +1419,7 @@ def get_sprints():
             
             # Get comments for this sprint
             comments_ref = db.collection('sprint_comments')
-            comments_query = comments_ref.where('sprint_id', '==', sprint.id)\
+            comments_query = comments_ref.where(filter=FieldFilter('sprint_id', '==', sprint.id))\
                                        .order_by('created_at', direction=firestore.Query.DESCENDING)
             comments = list(comments_query.stream())
             
@@ -1420,277 +1439,182 @@ def get_sprints():
         traceback.print_exc()
         return jsonify({'success': False, 'error': 'Failed to fetch sprints'}), 500
 
+def sprint_fields(data):
+    name = data.get('name')
+    goals = data.get('goals', [])
+    if not isinstance(name, str) or not name.strip() or not isinstance(goals, list) or not all(isinstance(g, str) for g in goals):
+        raise ValueError('Enter a sprint name and valid goals')
+    start = datetime.fromisoformat(data['startDate']).date()
+    end = datetime.fromisoformat(data['endDate']).date()
+    if not 0 < (end - start).days <= 366:
+        raise ValueError('Choose a sprint duration between two days and one year')
+    return {'name': name.strip(), 'goals': goals, 'start_date': start.isoformat(), 'end_date': end.isoformat()}
+
+
 @app.route('/api/sprints', methods=['POST'])
 @require_auth
 def create_sprint():
+    data = request.get_json()
     try:
-        # Check database connection first
-        global db
-        if not db:
-            print("❌ Database connection not available, reinitializing...")
-            firestore_initialized = init_firestore()
-            if not firestore_initialized:
-                return jsonify({'success': False, 'error': 'Database connection failed'}), 503
-            
-        data = request.json
-        company_id = request.company_id
-        team_id = data.get('team_id')
-        
-        print(f"🚀 Creating sprint for team_id: {team_id}, company_id: {company_id}")
-        print(f"📝 Received data: {data}")
-        
-        # Validate required fields (frontend sends startDate/endDate)
-        if not all([team_id, data.get('name'), data.get('startDate'), data.get('endDate')]):
-            print("❌ Missing required fields")
-            return jsonify({'success': False, 'error': 'Missing required fields: team_id, name, startDate, endDate'}), 400
-        
-        track_user_action('create_sprint', {'team_id': team_id}, team_id)
-        
-        sprint_data = {
-            'team_id': team_id,
-            'company_id': company_id,
-            'name': data.get('name'),
-            'start_date': data.get('startDate'),  # Frontend sends startDate
-            'end_date': data.get('endDate'),      # Frontend sends endDate
-            'goals': data.get('goals', []),
-            'description': data.get('description', ''),
-            'created_by': request.user_id,
-            'created_at': datetime.utcnow().isoformat(),
-            'status': 'active'
-        }
-        
-        print(f"💾 Sprint data to save: {sprint_data}")
-        
-        # Save to Firestore
+        sprint = sprint_fields(data)
+    except (TypeError, ValueError, KeyError):
+        return jsonify(error='Enter a name, goals and valid sprint dates'), 400
+    sprint.update(team_id=data['team_id'], company_id=request.company_id, status='planning',
+                  description=data.get('description', ''), created_by=request.user_id,
+                  created_at=utc_now().isoformat())
+    ref = db.collection('sprints').document()
+    ref.set(sprint)
+    return jsonify(success=True, sprint={**sprint, 'id': ref.id}), 201
+
+
+def archive_record(ref):
+    # Preserve the original ID and child records for administrator recovery.
+    @firestore.transactional
+    def archive(transaction):
+        snap = ref.get(transaction=transaction)
+        if snap.exists:
+            dest = db.collection('archived_' + ref.parent.id).document(ref.id)
+            transaction.set(dest, {**snap.to_dict(), 'archived_at': _now_ts(), 'archived_by': request.user_id})
+            transaction.delete(ref)
+    archive(db.transaction())
+
+
+@app.route('/api/sprints/<sprint_id>', methods=['PUT', 'DELETE'])
+@require_auth
+def change_sprint(sprint_id):
+    ref = db.collection('sprints').document(sprint_id)
+    if request.method == 'DELETE':
+        archive_record(ref)
+    else:
         try:
-            print("📤 Adding sprint to Firestore...")
-            doc_ref = db.collection('sprints').add(sprint_data)
-            sprint_id = doc_ref[1].id
-            sprint_data['id'] = sprint_id
-            print(f"✅ Sprint created successfully with id: {sprint_id}")
-            
-            # Verify the document was actually saved
-            saved_doc = db.collection('sprints').document(sprint_id).get()
-            if saved_doc.exists:
-                print(f"✅ Verified sprint exists in database")
-            else:
-                print(f"❌ Sprint not found in database after creation!")
-                
-            # Initialize analytics
-            sprint_data['analytics'] = {
-                'total_story_points': 0,
-                'completed_story_points': 0,
-                'completion_percentage': 0,
-                'task_counts': {'todo': 0, 'in_progress': 0, 'done': 0},
-                'total_tasks': 0
-            }
-            
-            # Broadcast real-time update
-            try:
-                socketio.emit('sprint_created', {
-                    'sprint': sprint_data,
-                    'team_id': team_id
-                }, room=f"team_{company_id}_{team_id}")
-            except Exception as socket_error:
-                print(f"Socket emit error: {socket_error}")
-                # Don't fail the request if socket fails
-            
-            return jsonify({'success': True, 'sprint': sprint_data})
-            
-        except Exception as firestore_error:
-            print(f"💥 Firestore error: {str(firestore_error)}")
-            traceback.print_exc()
-            return jsonify({'success': False, 'error': f'Database save failed: {str(firestore_error)}'}), 500
-            
-    except Exception as e:
-        print(f"💥 Sprint creation error: {str(e)}")
-        traceback.print_exc()
-        return jsonify({'success': False, 'error': 'Failed to create sprint'}), 500
+            fields = sprint_fields(request.get_json())
+        except (TypeError, ValueError, KeyError):
+            return jsonify(error='Enter a name, goals and valid sprint dates'), 400
+        ref.update(fields)
+    return jsonify(success=True)
+
+
+@app.route('/api/sprints/<sprint_id>/assign', methods=['POST'])
+@require_auth
+def start_sprint(sprint_id):
+    ref = db.collection('sprints').document(sprint_id)
+    @firestore.transactional
+    def start(transaction):
+        sprint = ref.get(transaction=transaction).to_dict() or {}
+        if sprint.get('status') == 'active':
+            return True
+        if (sprint.get('status') or 'planning') != 'planning':
+            return False
+        team = db.collection('teams').document(sprint['team_id'])
+        team.get(transaction=transaction)
+        active = ref.parent.where(filter=FieldFilter('team_id', '==', team.id)).where(filter=FieldFilter('status', '==', 'active'))
+        if list(active.limit(1).stream(transaction=transaction)):
+            return False
+        transaction.update(team, {'updated_at': _now_ts().isoformat()})
+        transaction.update(ref, {'status': 'active'})
+        return True
+    if not start(db.transaction()):
+        return jsonify(error='Only a planned sprint can start and the team may have one active sprint'), 409
+    return jsonify(success=True)
+
+
+def sprint_tasks(sprint_id, transaction=None):
+    # Canonical records take precedence over old demo records with the same ID.
+    docs = {}
+    for collection in ('sprint_tasks', 'tasks'):
+        for doc in db.collection(collection).where(filter=FieldFilter('sprint_id', '==', sprint_id)).stream(transaction=transaction):
+            docs[doc.id] = doc
+    return list(docs.values())
+
+
+def as_utc(value):
+    if not value:
+        return None
+    try:
+        dt = value if isinstance(value, datetime) else datetime.fromisoformat(value.replace('Z', '+00:00'))
+        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except (TypeError, AttributeError, ValueError):
+        return None
+
+
+def task_points(task):
+    return int(task.get('estimate', task.get('points', 1)) or 0)
+
 
 @app.route('/api/sprints/<sprint_id>/complete', methods=['POST'])
 @require_auth
 def complete_sprint(sprint_id):
-    """Mark sprint as completed and calculate final analytics"""
-    try:
-        # Check database connection (KEEPING YOUR FEATURE)
-        if not db:
-            print("Database connection not available")
-            return jsonify({'success': False, 'error': 'Database connection not available'}), 503
-            
-        print(f"Completing sprint: {sprint_id}")
-        
-        # Track user action (KEEPING YOUR FEATURE)
-        track_user_action('complete_sprint', {'sprint_id': sprint_id})
-        
-        sprint_ref = db.collection('sprints').document(sprint_id)
-        sprint_doc = sprint_ref.get()
-        
-        if not sprint_doc.exists:
-            print(f"Sprint {sprint_id} not found")
-            return jsonify({'error': 'Sprint not found'}), 404
-        
-        sprint_data = sprint_doc.to_dict()
-        print(f"Completing sprint: {sprint_data.get('name', 'Unnamed')}")
-        
-        # Calculate final sprint metrics
-        tasks_ref = db.collection('tasks')
-        tasks_query = tasks_ref.where('sprint_id', '==', sprint_id)
-        tasks = list(tasks_query.stream())
-        
-        print(f"Found {len(tasks)} tasks for sprint")
-        
-        total_story_points = 0
-        completed_story_points = 0
-        task_status_counts = {'todo': 0, 'in_progress': 0, 'done': 0}
-        
-        for task in tasks:
-            task_data = task.to_dict()
-            story_points = task_data.get('estimate', 1)
-            status = task_data.get('status', 'todo')
-            
-            total_story_points += story_points
-            if status in task_status_counts:
-                task_status_counts[status] += 1
-            
-            if status == 'done':
-                completed_story_points += story_points
-        
-        completion_percentage = (completed_story_points / total_story_points * 100) if total_story_points > 0 else 0
-        
-        print(f"Sprint metrics: {completed_story_points}/{total_story_points} points ({completion_percentage:.1f}%)")
-        
-        # Update sprint with completion data
-        update_data = {
-            'status': 'completed',
-            'completed_at': datetime.utcnow().isoformat(),
-            'final_analytics': {
-                'total_story_points': total_story_points,
-                'completed_story_points': completed_story_points,
-                'completion_percentage': round(completion_percentage, 1),
-                'task_counts': task_status_counts,
-                'total_tasks': len(tasks),
-                'velocity': completed_story_points
-            }
-        }
-        
-        sprint_ref.update(update_data)
-        print(f"Sprint {sprint_id} marked as completed")
-        
-        # ADD ONLY THIS (WebSocket notification for real-time update)
-        try:
-            socketio.emit('sprint_completed', {
-                'sprint_id': sprint_id,
-                'sprint_name': sprint_data.get('name', 'Sprint'),
-                'final_analytics': update_data['final_analytics']
-            }, room=f"team_{sprint_data.get('company_id')}_{sprint_data.get('team_id')}")
-            print(f"✅ Sent real-time sprint completion notification")
-        except Exception as socket_error:
-            print(f"Socket emit error: {socket_error}")
-            # Don't fail the request if socket fails
-        
-        return jsonify({
-            'success': True, 
-            'message': 'Sprint completed successfully',
-            'final_analytics': update_data['final_analytics']
-        })
-        
-    except Exception as e:
-        print(f"Error completing sprint: {str(e)}")
-        traceback.print_exc()
-        return jsonify({'success': False, 'error': 'Failed to complete sprint'}), 500
+    ref = db.collection('sprints').document(sprint_id)
 
-@app.route('/api/submit-standup', methods=['POST'])
-@require_auth
-def submit_standup_alt():
-    """Alternative endpoint for standup submission"""
-    return submit_standup()
-# ===== TASK ROUTES =====
+    @firestore.transactional
+    def complete(transaction):
+        sprint = ref.get(transaction=transaction).to_dict() or {}
+        if sprint.get('status') == 'completed':
+            return sprint, sprint.get('final_analytics', {})
+        if sprint.get('status') not in ('active', 'assigned'):
+            return sprint, None
+        tasks = [doc.to_dict() for doc in sprint_tasks(sprint_id, transaction)]
+        total = sum(task_points(task) for task in tasks)
+        done = sum(task_points(task) for task in tasks if task.get('status') == 'done')
+        counts = Counter(task.get('status', 'todo') for task in tasks)
+        metrics = {'total_story_points': total, 'completed_story_points': done, 'velocity': done,
+                   'total_tasks': len(tasks), 'completion_percentage': round(100 * done / total, 1) if total else 0,
+                   'task_counts': {status: counts[status] for status in ('todo', 'in_progress', 'done')}}
+        transaction.update(ref, {'status': 'completed', 'completed_at': utc_now().isoformat(), 'final_analytics': metrics})
+        return sprint, metrics
+
+    sprint, metrics = complete(db.transaction())
+    if metrics is None:
+        return jsonify(error='Start the sprint before completing it'), 409
+    if sprint.get('status') != 'completed':
+        socketio.emit('sprint_completed', {'sprint_id': sprint_id, 'sprint_name': sprint.get('name'),
+                      'final_analytics': metrics}, room=f"team_{request.company_id}_{sprint['team_id']}")
+    return jsonify(success=True, final_analytics=metrics)
+
+
 @app.route('/api/tasks', methods=['POST'])
+@app.route('/api/tasks/<task_id>', methods=['PUT', 'DELETE'])
 @require_auth
-def create_task():
-    try:
-        data = request.json
-        company_id = request.company_id
-        
-        track_user_action('create_task', {'sprint_id': data.get('sprint_id')})
-        
-        task_data = {
-            'sprint_id': data.get('sprint_id'),
-            'company_id': company_id,
-            'title': data.get('title'),
-            'assignee': data.get('assignee', 'Unassigned'),
-            'status': data.get('status', 'todo'),
-            'estimate': int(data.get('estimate', 1)),
-            'created_by': request.user_id,
-            'created_at': datetime.utcnow().isoformat()
-        }
-        
-        if not all([task_data['sprint_id'], task_data['title']]):
-            return jsonify({'error': 'Missing required fields'}), 400
-        
-        doc_ref = db.collection('tasks').add(task_data)
-        task_data['id'] = doc_ref[1].id
-        
-        # Emit real-time update
-        socketio.emit('task_created', {
-            'task': task_data,
-            'sprint_id': task_data['sprint_id']
-        }, room=f'sprint_{task_data["sprint_id"]}')
-        
-        return jsonify({'success': True, 'task': task_data})
-    except Exception as e:
-        print(f"Error creating task: {str(e)}")
-        return jsonify({'success': False, 'error': 'Failed to create task'}), 500
+def save_task(task_id=None):
+    data = request.get_json(silent=True) or {}
+    creating = request.method == 'POST'
+    if creating and not data.get('title'):
+        return jsonify(error='A task title is required'), 400
+    ref = (db.collection('tasks').document() if creating
+           else db.collection(request.task_collection).document(task_id))
+    @firestore.transactional
+    def save(transaction):
+        task = {} if creating else ref.get(transaction=transaction).to_dict()
+        if task is None:
+            return None, 404
+        sprint_id = data.get('sprint_id') if creating else task['sprint_id']
+        sprint_ref = db.collection('sprints').document(sprint_id)
+        sprint = sprint_ref.get(transaction=transaction).to_dict()
+        if not sprint or sprint.get('status') == 'completed':
+            return None, 409
+        now = utc_now().isoformat()
+        old_status = task.get('status')
+        if creating:
+            task.update(sprint_id=sprint_id, company_id=request.company_id, team_id=sprint['team_id'],
+                        status='todo', assignee='Unassigned', estimate=1, created_by=request.user_id, created_at=now)
+        if request.method == 'DELETE':
+            transaction.delete(ref)
+        else:
+            task.update({key: data[key] for key in ('title', 'assignee', 'status', 'estimate') if key in data})
+            task['updated_at'] = now
+            if old_status != task.get('status'):
+                task['completed_at'] = now if task.get('status') == 'done' else None
+            transaction.set(ref, task)
+        transaction.update(sprint_ref, {'updated_at': now})
+        return {**task, 'id': ref.id}, 200
 
-@app.route('/api/tasks/<task_id>', methods=['PUT'])
-@require_auth
-def update_task(task_id):
-    try:
-        data = request.json
-        
-        track_user_action('update_task', {'task_id': task_id, 'new_status': data.get('status')})
-        
-        task_ref = db.collection('tasks').document(task_id)
-        task_doc = task_ref.get()
-        
-        if not task_doc.exists:
-            return jsonify({'error': 'Task not found'}), 404
-        
-        update_data = {
-            'updated_at': datetime.utcnow().isoformat()
-        }
-        
-        # Track status changes for analytics
-        old_task_data = task_doc.to_dict()
-        old_status = old_task_data.get('status')
-        new_status = data.get('status')
-        
-        # Update allowed fields
-        allowed_fields = ['title', 'assignee', 'status', 'estimate']
-        for field in allowed_fields:
-            if field in data:
-                update_data[field] = data[field]
-        
-        task_ref.update(update_data)
-        
-        # Get updated task data
-        updated_task = task_ref.get().to_dict()
-        updated_task['id'] = task_id
-        
-        # Emit real-time update
-        socketio.emit('task_updated', {
-            'task': updated_task,
-            'sprint_id': updated_task['sprint_id'],
-            'status_change': {
-                'old_status': old_status,
-                'new_status': new_status
-            }
-        }, room=f'sprint_{updated_task["sprint_id"]}')
-        
-        return jsonify({'success': True, 'task': updated_task})
-    except Exception as e:
-        print(f"Error updating task: {str(e)}")
-        return jsonify({'success': False, 'error': 'Failed to update task'}), 500
+    task, status = save(db.transaction())
+    if task is None:
+        return jsonify(error='Task unavailable or sprint closed'), status
+    event = {'POST': 'task_created', 'PUT': 'task_updated', 'DELETE': 'task_deleted'}[request.method]
+    socketio.emit(event, {'task': task, 'task_id': ref.id, 'sprint_id': task['sprint_id']}, room=f"sprint_{task['sprint_id']}")
+    return jsonify(success=True, task=task)
+
 
 @app.route('/api/teams/<team_id>/role', methods=['PUT'])
 @require_auth
@@ -1725,7 +1649,7 @@ def update_team_member_role(team_id):
         # Update member role
         team_ref.update({
             f'member_roles.{target_member_id}': new_role,
-            'updated_at': datetime.utcnow().isoformat()
+            'updated_at': utc_now().isoformat()
         })
         
         return jsonify({
@@ -1736,34 +1660,6 @@ def update_team_member_role(team_id):
     except Exception as e:
         print(f"Error updating member role: {str(e)}")
         return jsonify({'error': 'Failed to update role'}), 500
-
-@app.route('/api/tasks/<task_id>', methods=['DELETE'])
-@require_auth
-def delete_task(task_id):
-    try:
-        task_ref = db.collection('tasks').document(task_id)
-        task_doc = task_ref.get()
-        
-        if not task_doc.exists:
-            return jsonify({'error': 'Task not found'}), 404
-        
-        task_data = task_doc.to_dict()
-        sprint_id = task_data.get('sprint_id')
-        
-        track_user_action('delete_task', {'task_id': task_id, 'sprint_id': sprint_id})
-        
-        task_ref.delete()
-        
-        # Emit real-time update
-        socketio.emit('task_deleted', {
-            'task_id': task_id,
-            'sprint_id': sprint_id
-        }, room=f'sprint_{sprint_id}')
-        
-        return jsonify({'success': True, 'message': 'Task deleted'})
-    except Exception as e:
-        print(f"Error deleting task: {str(e)}")
-        return jsonify({'success': False, 'error': 'Failed to delete task'}), 500
 
 # ===== /api/blockers endpoints (list, resolve, priority) =====
 @app.route("/api/blockers", methods=["GET"])
@@ -1776,15 +1672,15 @@ def api_list_blockers():
     if not team_id:
         return jsonify({"error": "team_id is required"}), 400
 
-    q = db.collection("blockers").where("team_id", "==", team_id)
+    q = db.collection("blockers").where(filter=FieldFilter("team_id", "==", team_id))
     if status:
-        q = q.where("status", "==", status)
+        q = q.where(filter=FieldFilter("status", "==", status))
     if severity:
-        q = q.where("severity", "==", severity)
+        q = q.where(filter=FieldFilter("severity", "==", severity))
 
     # Prefer ordering by created_at, but fall back if an index is missing or field absent
     try:
-        docs = (
+        docs = list(
             q.order_by("created_at", direction=firestore.Query.DESCENDING)
              .limit(100)
              .stream()
@@ -1812,55 +1708,27 @@ def api_resolve_blocker(blocker_id):
     if not snap.exists:
         return jsonify({"error": "not_found"}), 404
     ref.update({"status": "resolved", "resolved_at": _now_ts()})
-    return jsonify({"ok": True})
+    return jsonify({"ok": True, "success": True})
 
 
-@app.route("/api/blockers/<blocker_id>/priority", methods=["PUT"])
+@app.route("/api/blockers/<blocker_id>/priority", methods=["PUT", "POST"])
 @require_auth
 def api_update_blocker_priority(blocker_id):
     body = request.get_json(force=True, silent=True) or {}
-    severity = (body.get("severity") or "").lower()
+    severity = (body.get("severity") or body.get("priority") or "").lower()
     if severity not in ("low", "medium", "high"):
         return jsonify({"error": "invalid_severity"}), 400
     ref = db.collection("blockers").document(blocker_id)
     if not ref.get().exists:
         return jsonify({"error": "not_found"}), 404
     ref.update({"severity": severity})
-    return jsonify({"ok": True})
+    return jsonify({"ok": True, "success": True})
 
-# --- Blockers mutations ---
-@app.route('/api/blockers/<blocker_id>/priority', methods=['POST', 'OPTIONS'])
+@app.route('/api/blockers/<blocker_id>/escalate', methods=['POST'])
 @require_auth
-def api_update_blocker_priority_post(blocker_id):
-    data = request.get_json(silent=True) or {}
-    severity = (data.get('severity') or data.get('priority') or '').lower().strip()
-    if severity not in ('low', 'medium', 'high'):
-        return jsonify({'success': False, 'error': 'invalid_severity'}), 400
-
-    try:
-        db.collection('blockers').document(blocker_id).update({
-            'severity': severity,
-            'updated_at': firestore.SERVER_TIMESTAMP,
-        })
-        return jsonify({'success': True})
-    except Exception as e:
-        current_app.logger.exception("Failed to update blocker priority")
-        return jsonify({'success': False, 'error': str(e)}), 500
-
-
-@app.route('/api/blockers/<blocker_id>/resolve', methods=['POST', 'OPTIONS'])
-@require_auth
-def api_resolve_blocker_post(blocker_id):
-    try:
-        db.collection('blockers').document(blocker_id).update({
-            'status': 'resolved',
-            'resolved_at': firestore.SERVER_TIMESTAMP,
-            'updated_at': firestore.SERVER_TIMESTAMP,
-        })
-        return jsonify({'success': True})
-    except Exception as e:
-        current_app.logger.exception("Failed to resolve blocker")
-        return jsonify({'success': False, 'error': str(e)}), 500
+def escalate_blocker(blocker_id):
+    db.collection('blockers').document(blocker_id).update({'severity': 'high', 'escalated': True})
+    return jsonify(success=True)
 
 
 @app.route("/api/blockers/count", methods=["GET"])
@@ -1869,7 +1737,7 @@ def blockers_count():
     team_id = request.args.get("team_id")
     if not team_id:
         return jsonify({"error": "team_id is required"}), 400
-    q = db.collection("blockers").where("team_id", "==", team_id).where("status", "==", "active")
+    q = db.collection("blockers").where(filter=FieldFilter("team_id", "==", team_id)).where(filter=FieldFilter("status", "==", "active"))
     n = sum(1 for _ in q.stream())
     return jsonify({"count": n})
 
@@ -1880,7 +1748,7 @@ def blockers_stats():
     if not team_id:
         return jsonify({"error": "team_id is required"}), 400
 
-    q = db.collection("blockers").where("team_id", "==", team_id)
+    q = db.collection("blockers").where(filter=FieldFilter("team_id", "==", team_id))
     all_items = [{**d.to_dict(), "id": d.id} for d in q.stream()]
 
     def c(pred):
@@ -1919,7 +1787,9 @@ def blockers_stats():
     )
 
     # Optional: rate of standups with blockers; unknown here → 0
-    blocker_rate_pct = 0
+    entries = [doc.to_dict() for doc in db.collection('standups').where(filter=FieldFilter('team_id', '==', team_id)).stream()]
+    with_blockers = sum(bool(entry.get('blocker_analysis', {}).get('has_blockers') or entry.get('blockers')) for entry in entries)
+    blocker_rate_pct = 100 * with_blockers / len(entries) if entries else None
 
     stats = {
         # Back-compat simple keys
@@ -1954,8 +1824,8 @@ def api_sprint_progress():
     try:
         sprint_q = (
             db.collection("sprints")
-            .where("team_id", "==", team_id)
-            .where("status", "==", "active")
+            .where(filter=FieldFilter("team_id", "==", team_id))
+            .where(filter=FieldFilter("status", "==", "active"))
             .limit(1)
             .get()
         )
@@ -1973,19 +1843,14 @@ def api_sprint_progress():
         sprint = sprint_q[0].to_dict()
         sid = sprint.get("id") or sprint_q[0].id
 
-        tasks = (
-            db.collection("sprint_tasks")
-            .where("team_id", "==", team_id)
-            .where("sprint_id", "==", sid)
-            .get()
-        )
+        tasks = sprint_tasks(sid)
         total_tasks = len(tasks)
         completed_tasks = 0
         total_points = 0
         completed_points = 0
         for t in tasks:
             td = t.to_dict()
-            pts = int(td.get("points", 0) or 0)
+            pts = task_points(td)
             total_points += pts
             if td.get("status") == "done":
                 completed_tasks += 1
@@ -2003,7 +1868,7 @@ def api_sprint_progress():
         })
     except Exception as e:
         current_app.logger.exception("sprint progress error")
-        return jsonify({"success": False, "error": str(e)}), 500
+        return jsonify({"success": False, "error": "Unable to complete request"}), 500
 
 
 # --- Sprint: burndown ---
@@ -2017,8 +1882,8 @@ def api_sprint_burndown():
     try:
         s_q = (
             db.collection("sprints")
-            .where("team_id", "==", team_id)
-            .where("status", "==", "active")
+            .where(filter=FieldFilter("team_id", "==", team_id))
+            .where(filter=FieldFilter("status", "==", "active"))
             .limit(1)
             .get()
         )
@@ -2031,14 +1896,9 @@ def api_sprint_burndown():
         start = datetime.fromisoformat(s["start_date"])  # e.g., "2025-08-01T00:00:00"
         end = datetime.fromisoformat(s["end_date"])
 
-        tasks = (
-            db.collection("sprint_tasks")
-            .where("team_id", "==", team_id)
-            .where("sprint_id", "==", sid)
-            .get()
-        )
+        tasks = sprint_tasks(sid)
 
-        total_points = sum(int((t.to_dict().get("points") or 0)) for t in tasks)
+        total_points = sum(task_points(t.to_dict()) for t in tasks)
 
         labels = [d.strftime("%m/%d") for d in _date_range(start, end)]
         days = len(labels) if labels else 0
@@ -2053,18 +1913,18 @@ def api_sprint_burndown():
             td = t.to_dict()
             if td.get("status") == "done":
                 try:
-                    c_at = datetime.fromisoformat(td.get("completed_at"))
+                    c_at = datetime.fromisoformat(td.get("completed_at") or td["updated_at"])
                 except Exception:
-                    c_at = end
+                    continue
                 key = c_at.strftime("%Y-%m-%d")
-                done_by_day[key] = done_by_day.get(key, 0) + int(td.get("points") or 0)
+                done_by_day[key] = done_by_day.get(key, 0) + task_points(td)
 
         cumulative_done = 0
         actual = []
         for d in _date_range(start, end):
             cumulative_done += done_by_day.get(d.strftime("%Y-%m-%d"), 0)
             remaining = max(total_points - cumulative_done, 0)
-            actual.append(remaining)
+            actual.append(remaining if d.date() <= datetime.now(timezone.utc).date() else None)
 
         return jsonify({
             "success": True,
@@ -2077,70 +1937,9 @@ def api_sprint_burndown():
         })
     except Exception as e:
         current_app.logger.exception("sprint burndown error")
-        return jsonify({"success": False, "error": str(e)}), 500
+        return jsonify({"success": False, "error": "Unable to complete request"}), 500
 
 
-# --- Sprint: optional demo seeder ---
-@app.route("/api/sprint/seed-demo", methods=["POST"])
-@require_auth
-def api_sprint_seed_demo():
-    team_id = (request.get_json(silent=True) or {}).get("team_id")
-    if not team_id:
-        return jsonify({"success": False, "error": "team_id required"}), 400
-
-    try:
-        s_q = (
-            db.collection("sprints")
-            .where("team_id", "==", team_id)
-            .where("status", "==", "active")
-            .limit(1)
-            .get()
-        )
-        if s_q:
-            return jsonify({"success": True, "skipped": True})
-
-        start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
-        end = start + timedelta(days=13)
-        sprint_ref = db.collection("sprints").document()
-        sprint = {
-            "id": sprint_ref.id,
-            "team_id": team_id,
-            "name": "Sprint Demo",
-            "status": "active",
-            "start_date": start.isoformat(),
-            "end_date": end.isoformat(),
-            "created_at": datetime.utcnow().isoformat(),
-        }
-        sprint_ref.set(sprint)
-
-        demo_tasks = [
-            {"title": "Landing page polish", "points": 3, "status": "done", "completed_at": (start + timedelta(days=2)).isoformat()},
-            {"title": "Auth edge cases", "points": 5, "status": "in_progress"},
-            {"title": "Blockers API wire-up", "points": 3, "status": "done", "completed_at": (start + timedelta(days=5)).isoformat()},
-            {"title": "Burndown chart", "points": 5, "status": "todo"},
-            {"title": "Sprint progress tile", "points": 2, "status": "in_progress"},
-            {"title": "Analytics tidy", "points": 3, "status": "todo"},
-        ]
-        batch = db.batch()
-        for t in demo_tasks:
-            ref = db.collection("sprint_tasks").document()
-            batch.set(
-                ref,
-                {
-                    "id": ref.id,
-                    "team_id": team_id,
-                    "sprint_id": sprint_ref.id,
-                    **t,
-                    "created_at": datetime.utcnow().isoformat(),
-                },
-            )
-        batch.commit()
-        return jsonify({"success": True})
-    except Exception as e:
-        current_app.logger.exception("sprint seed-demo error")
-        return jsonify({"success": False, "error": str(e)}), 500
-
-# ===== FIRST-CLASS BLOCKER ROUTES (no /api prefix) =====
 @app.route('/blockers/active', methods=['GET'])
 @require_auth
 def get_active_blockers_v2():
@@ -2152,9 +1951,9 @@ def get_active_blockers_v2():
             return jsonify({'error': 'team_id is required'}), 400
 
         q = db.collection('blockers') \
-            .where('company_id', '==', company_id) \
-            .where('team_id', '==', team_id) \
-            .where('status', '==', 'active')
+            .where(filter=FieldFilter('company_id', '==', company_id)) \
+            .where(filter=FieldFilter('team_id', '==', team_id)) \
+            .where(filter=FieldFilter('status', '==', 'active'))
 
         blockers = []
         for doc in q.stream():
@@ -2192,7 +1991,7 @@ def resolve_blocker_v2(blocker_id):
 
         update = {
             'status': 'resolved',
-            'resolved_at': datetime.utcnow().isoformat(),
+            'resolved_at': utc_now().isoformat(),
             'resolved_by': user_email
         }
         if resolution:
@@ -2236,7 +2035,7 @@ def update_blocker_priority_v2(blocker_id):
 
         blocker_ref.update({
             'severity': new_priority,
-            'updated_at': datetime.utcnow().isoformat()
+            'updated_at': utc_now().isoformat()
         })
 
         # Optional audit log
@@ -2245,7 +2044,7 @@ def update_blocker_priority_v2(blocker_id):
                 'blocker_id': blocker_id,
                 'new_priority': new_priority,
                 'updated_by': user_email,
-                'updated_at': datetime.utcnow().isoformat(),
+                'updated_at': utc_now().isoformat(),
                 'company_id': company_id
             })
         except Exception:
@@ -2262,7 +2061,7 @@ def update_blocker_priority_v2(blocker_id):
 def analyze_blocker_v2(blocker_id):
     """Analyze blocker with OpenAI and store results on blocker doc"""
     try:
-        if not os.getenv('OPENAI_API_KEY'):
+        if not ai_enabled():
             return jsonify({'error': 'AI analysis not available'}), 503
 
         company_id = request.company_id
@@ -2293,7 +2092,7 @@ def analyze_blocker_v2(blocker_id):
         """
 
         response = client.chat.completions.create(
-            model="gpt-3.5-turbo",
+            model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
             messages=[{"role": "user", "content": prompt}],
             max_tokens=300,
             temperature=0.3
@@ -2312,7 +2111,7 @@ def analyze_blocker_v2(blocker_id):
         blocker_ref.update({
             'ai_analysis': analysis.get('analysis', ''),
             'ai_suggestions': analysis.get('suggestions', []),
-            'updated_at': datetime.utcnow().isoformat()
+            'updated_at': utc_now().isoformat()
         })
 
         # Optional: historical log
@@ -2320,7 +2119,7 @@ def analyze_blocker_v2(blocker_id):
             db.collection('blocker_ai_analyses').add({
                 'blocker_id': blocker_id,
                 'analysis': analysis,
-                'analyzed_at': datetime.utcnow().isoformat(),
+                'analyzed_at': utc_now().isoformat(),
                 'company_id': company_id
             })
         except Exception:
@@ -2351,13 +2150,13 @@ def add_sprint_comment(sprint_id):
         comment_data = {
             'sprint_id': sprint_id,
             'company_id': company_id,
-            'author': data.get('author', 'Anonymous'),
+            'author': request.user_name or request.user_email,
             'text': data.get('text'),
             'created_by': request.user_id,
-            'created_at': datetime.utcnow().isoformat()
+            'created_at': utc_now().isoformat()
         }
         
-        print(f"Comment data: {comment_data}")
+        
         
         if not comment_data['text']:
             print("Comment text is required")
@@ -2393,7 +2192,7 @@ def get_sprint_comments(sprint_id):
         track_user_action('view_comments', {'sprint_id': sprint_id})
         
         comments_ref = db.collection('sprint_comments')
-        query = comments_ref.where('sprint_id', '==', sprint_id)\
+        query = comments_ref.where(filter=FieldFilter('sprint_id', '==', sprint_id))\
                           .order_by('created_at', direction=firestore.Query.DESCENDING)
         comments = query.stream()
         
@@ -2425,8 +2224,8 @@ def get_retrospectives():
         track_user_action('view_retrospectives', {'team_id': team_id}, team_id)
         
         retros_ref = db.collection('retrospectives')
-        query = retros_ref.where('team_id', '==', team_id)\
-                         .where('company_id', '==', company_id)\
+        query = retros_ref.where(filter=FieldFilter('team_id', '==', team_id))\
+                         .where(filter=FieldFilter('company_id', '==', company_id))\
                          .order_by('created_at', direction=firestore.Query.DESCENDING)\
                          .limit(10)
         
@@ -2461,7 +2260,8 @@ def create_retrospective():
         # Verify team belongs to current company
         team_ref = db.collection('teams').document(team_id)
         team_doc = team_ref.get()
-        if not team_doc.exists or team_doc.to_dict().get('company_id') != company_id:
+        if (not team_doc.exists or team_doc.to_dict().get('company_id') != company_id
+                or request.user_id not in team_doc.to_dict().get('members', [])):
             return jsonify({'error': 'Team not found or access denied'}), 403
         
         retro_data = {
@@ -2472,7 +2272,7 @@ def create_retrospective():
             'what_could_improve': data.get('what_could_improve', []),
             'action_items': data.get('action_items', []),
             'created_by': request.user_id,
-            'created_at': datetime.utcnow().isoformat()
+            'created_at': utc_now().isoformat()
         }
         
         # Save retrospective
@@ -2506,16 +2306,16 @@ def submit_retrospective_feedback():
         if not team_id:
             return jsonify({'error': 'team_id is required'}), 400
         
-        track_user_action('submit_retrospective_feedback', {'team_id': team_id}, team_id)
-        
-        # Verify team belongs to current company
-        team_ref = db.collection('teams').document(team_id)
-        team_doc = team_ref.get()
-        if not team_doc.exists or team_doc.to_dict().get('company_id') != company_id:
+        team = db.collection('teams').document(team_id).get().to_dict() or {}
+        if team.get('company_id') != company_id or request.user_id not in team.get('members', []):
             return jsonify({'error': 'Team not found or access denied'}), 403
-        
+        if data.get('category') not in ('went_well', 'could_improve', 'action_items'):
+            return jsonify({'error': 'Invalid category'}), 400
+        if not isinstance(data.get('feedback'), str) or not data['feedback'].strip():
+            return jsonify({'error': 'Feedback is required'}), 400
+
         # Use ISO timestamp instead of SERVER_TIMESTAMP for WebSocket compatibility
-        current_time = datetime.utcnow().isoformat()
+        current_time = utc_now().isoformat()
         
         feedback_data = {
             'team_id': team_id,
@@ -2523,7 +2323,7 @@ def submit_retrospective_feedback():
             'category': data.get('category'),  # went_well, could_improve, action_items
             'feedback': data.get('feedback'),
             'anonymous': data.get('anonymous', True),
-            'created_by': request.user_id if not data.get('anonymous') else None,
+            'created_by': request.user_id if data.get('anonymous') is False else None,
             'created_at': current_time
         }
         
@@ -2589,9 +2389,9 @@ def get_team_velocity():
         
         # Get completed sprints for velocity calculation
         sprints_ref = db.collection('sprints')
-        completed_sprints = sprints_ref.where('team_id', '==', team_id)\
-                                     .where('company_id', '==', company_id)\
-                                     .where('status', '==', 'completed')\
+        completed_sprints = sprints_ref.where(filter=FieldFilter('team_id', '==', team_id))\
+                                     .where(filter=FieldFilter('company_id', '==', company_id))\
+                                     .where(filter=FieldFilter('status', '==', 'completed'))\
                                      .order_by('completed_at', direction=firestore.Query.DESCENDING)\
                                      .limit(10)
         
@@ -2637,13 +2437,13 @@ def get_sentiment_trends():
         track_user_action('view_sentiment_analytics', {'team_id': team_id}, team_id)
         
         # Get last 30 days of standups
-        end_date = datetime.utcnow()
+        end_date = utc_now()
         start_date = end_date - timedelta(days=30)
         
         standups_ref = db.collection('standups')
-        query = standups_ref.where('team_id', '==', team_id)\
-                          .where('company_id', '==', company_id)\
-                          .where('date', '>=', start_date.strftime('%Y-%m-%d'))\
+        query = standups_ref.where(filter=FieldFilter('team_id', '==', team_id))\
+                          .where(filter=FieldFilter('company_id', '==', company_id))\
+                          .where(filter=FieldFilter('date', '>=', start_date.strftime('%Y-%m-%d')))\
                           .order_by('date')
         
         standups = query.stream()
@@ -2702,13 +2502,13 @@ def get_blocker_summary():
         track_user_action('view_blocker_analytics', {'team_id': team_id}, team_id)
         
         # Get last 30 days of standups with blockers
-        end_date = datetime.utcnow()
+        end_date = utc_now()
         start_date = end_date - timedelta(days=30)
         
         standups_ref = db.collection('standups')
-        query = standups_ref.where('team_id', '==', team_id)\
-                          .where('company_id', '==', company_id)\
-                          .where('date', '>=', start_date.strftime('%Y-%m-%d'))
+        query = standups_ref.where(filter=FieldFilter('team_id', '==', team_id))\
+                          .where(filter=FieldFilter('company_id', '==', company_id))\
+                          .where(filter=FieldFilter('date', '>=', start_date.strftime('%Y-%m-%d')))
         
         standups = query.stream()
         
@@ -2780,14 +2580,14 @@ def get_productivity_metrics():
         track_user_action('view_productivity_metrics', {'team_id': team_id}, team_id)
         
         # Get last 90 days of data
-        end_date = datetime.utcnow()
+        end_date = utc_now()
         start_date = end_date - timedelta(days=90)
         
         # Get standups count per week
         standups_ref = db.collection('standups')
-        standups_query = standups_ref.where('team_id', '==', team_id)\
-                                    .where('company_id', '==', company_id)\
-                                    .where('date', '>=', start_date.strftime('%Y-%m-%d'))
+        standups_query = standups_ref.where(filter=FieldFilter('team_id', '==', team_id))\
+                                    .where(filter=FieldFilter('company_id', '==', company_id))\
+                                    .where(filter=FieldFilter('date', '>=', start_date.strftime('%Y-%m-%d')))
         
         standups = list(standups_query.stream())
         
@@ -2803,9 +2603,9 @@ def get_productivity_metrics():
         
         # Get sprint completion rates
         sprints_ref = db.collection('sprints')
-        sprints_query = sprints_ref.where('team_id', '==', team_id)\
-                                  .where('company_id', '==', company_id)\
-                                  .where('status', '==', 'completed')
+        sprints_query = sprints_ref.where(filter=FieldFilter('team_id', '==', team_id))\
+                                  .where(filter=FieldFilter('company_id', '==', company_id))\
+                                  .where(filter=FieldFilter('status', '==', 'completed'))
         
         completed_sprints = list(sprints_query.stream())
         
@@ -2873,17 +2673,18 @@ def get_active_blockers():
         # Verify team belongs to current company
         team_ref = db.collection('teams').document(team_id)
         team_doc = team_ref.get()
-        if not team_doc.exists or team_doc.to_dict().get('company_id') != company_id:
+        if (not team_doc.exists or team_doc.to_dict().get('company_id') != company_id
+                or request.user_id not in team_doc.to_dict().get('members', [])):
             return jsonify({'error': 'Team not found or access denied'}), 403
         
         # Get last 30 days of standups with blockers
-        end_date = datetime.utcnow()
+        end_date = utc_now()
         start_date = end_date - timedelta(days=30)
         
         standups_ref = db.collection('standups')
-        query = standups_ref.where('team_id', '==', team_id)\
-                          .where('company_id', '==', company_id)\
-                          .where('date', '>=', start_date.strftime('%Y-%m-%d'))
+        query = standups_ref.where(filter=FieldFilter('team_id', '==', team_id))\
+                          .where(filter=FieldFilter('company_id', '==', company_id))\
+                          .where(filter=FieldFilter('date', '>=', start_date.strftime('%Y-%m-%d')))
         
         standups = query.stream()
         
@@ -2973,7 +2774,7 @@ def resolve_standup_blocker(blocker_id):
             'resolution': resolution,
             'resolved_by': user_email,
             'resolved_by_id': user_id,
-            'resolved_at': datetime.utcnow().isoformat(),
+            'resolved_at': utc_now().isoformat(),
             'status': 'resolved'
         }
         
@@ -3003,9 +2804,9 @@ def resolve_standup_blocker(blocker_id):
         print(f"Error resolving blocker: {str(e)}")
         return jsonify({'success': False, 'error': 'Failed to resolve blocker'}), 500
 
-@app.route('/api/blockers/<blocker_id>/escalate', methods=['POST'])
+@app.route('/api/standup-blockers/<blocker_id>/escalate', methods=['POST'])
 @require_auth
-def escalate_blocker(blocker_id):
+def escalate_legacy_blocker(blocker_id):
     """Escalate a blocker to team lead/management"""
     try:
         company_id = request.company_id
@@ -3038,7 +2839,7 @@ def escalate_blocker(blocker_id):
             'company_id': company_id,
             'escalated_by': user_email,
             'escalated_by_id': user_id,
-            'escalated_at': datetime.utcnow().isoformat(),
+            'escalated_at': utc_now().isoformat(),
             'status': 'escalated',
             'original_blocker': standup_data.get('blockers', ''),
             'original_user': standup_data.get('user_email', '')
@@ -3085,14 +2886,14 @@ def get_blocker_analytics():
         track_user_action('view_blocker_analytics', {'team_id': team_id}, team_id)
         
         # Get last 30 days of data
-        end_date = datetime.utcnow()
+        end_date = utc_now()
         start_date = end_date - timedelta(days=30)
         
         # Get standups with blockers
         standups_ref = db.collection('standups')
-        query = standups_ref.where('team_id', '==', team_id)\
-                          .where('company_id', '==', company_id)\
-                          .where('date', '>=', start_date.strftime('%Y-%m-%d'))
+        query = standups_ref.where(filter=FieldFilter('team_id', '==', team_id))\
+                          .where(filter=FieldFilter('company_id', '==', company_id))\
+                          .where(filter=FieldFilter('date', '>=', start_date.strftime('%Y-%m-%d')))
         
         standups = list(query.stream())
         
@@ -3131,8 +2932,8 @@ def get_blocker_analytics():
         
         # Get resolution data
         resolutions_ref = db.collection('blocker_resolutions')
-        resolutions_query = resolutions_ref.where('team_id', '==', team_id)\
-                                         .where('company_id', '==', company_id)
+        resolutions_query = resolutions_ref.where(filter=FieldFilter('team_id', '==', team_id))\
+                                         .where(filter=FieldFilter('company_id', '==', company_id))
         
         resolved_count = 0
         avg_resolution_time = 0
@@ -3198,12 +2999,12 @@ def get_team_blocker_summary():
             return jsonify({'error': 'team_id is required'}), 400
         
         # Get today's blockers
-        today = datetime.utcnow().strftime('%Y-%m-%d')
+        today = utc_now().strftime('%Y-%m-%d')
         
         standups_ref = db.collection('standups')
-        today_query = standups_ref.where('team_id', '==', team_id)\
-                                 .where('company_id', '==', company_id)\
-                                 .where('date', '==', today)
+        today_query = standups_ref.where(filter=FieldFilter('team_id', '==', team_id))\
+                                 .where(filter=FieldFilter('company_id', '==', company_id))\
+                                 .where(filter=FieldFilter('date', '==', today))
         
         active_blockers = []
         high_priority_count = 0
@@ -3247,7 +3048,7 @@ def get_blocker_status(standup_id, keyword):
     try:
         # Check if blocker has been resolved
         resolutions_ref = db.collection('blocker_resolutions')
-        resolution_query = resolutions_ref.where('standup_id', '==', standup_id).limit(1)
+        resolution_query = resolutions_ref.where(filter=FieldFilter('standup_id', '==', standup_id)).limit(1)
         
         for resolution in resolution_query.stream():
             resolution_data = resolution.to_dict()
@@ -3260,7 +3061,7 @@ def get_blocker_status(standup_id, keyword):
         
         # Check if blocker has been escalated
         escalations_ref = db.collection('blocker_escalations')
-        escalation_query = escalations_ref.where('standup_id', '==', standup_id).limit(1)
+        escalation_query = escalations_ref.where(filter=FieldFilter('standup_id', '==', standup_id)).limit(1)
         
         for escalation in escalation_query.stream():
             escalation_data = escalation.to_dict()
@@ -3320,8 +3121,8 @@ def add_team_member(team_id):
         team_ref.update({
             'members': firestore.ArrayUnion([member_id]),
             f'member_roles.{member_id}': member_role,
-            f'member_joined.{member_id}': datetime.utcnow().isoformat(),
-            'updated_at': datetime.utcnow().isoformat()
+            f'member_joined.{member_id}': utc_now().isoformat(),
+            'updated_at': utc_now().isoformat()
         })
         
         track_user_action('add_team_member', {
@@ -3337,7 +3138,7 @@ def add_team_member(team_id):
                 'id': member_id,
                 'email': member_email,
                 'role': member_role,
-                'joined_at': datetime.utcnow().isoformat()
+                'joined_at': utc_now().isoformat()
             }
         })
         
@@ -3374,9 +3175,10 @@ def remove_team_member(team_id, member_id):
             'members': firestore.ArrayRemove([member_id]),
             f'member_roles.{member_id}': firestore.DELETE_FIELD,
             f'member_joined.{member_id}': firestore.DELETE_FIELD,
-            'updated_at': datetime.utcnow().isoformat()
+            'updated_at': utc_now().isoformat()
         })
         
+        revoke_sockets([member_id])
         track_user_action('remove_team_member', {
             'team_id': team_id,
             'member_id': member_id
@@ -3420,7 +3222,7 @@ def update_member_role(team_id, member_id):
         # Update member role
         team_ref.update({
             f'member_roles.{member_id}': new_role,
-            'updated_at': datetime.utcnow().isoformat()
+            'updated_at': utc_now().isoformat()
         })
         
         return jsonify({
@@ -3431,6 +3233,19 @@ def update_member_role(team_id, member_id):
     except Exception as e:
         print(f"Error updating member role: {str(e)}")
         return jsonify({'error': 'Failed to update role'}), 500
+
+@app.route('/api/teams/<team_id>/leave', methods=['POST'])
+@require_auth
+def leave_team(team_id):
+    team = db.collection('teams').document(team_id)
+    if team.get().to_dict().get('owner_id') == request.user_id:
+        return jsonify({'error': 'The team owner cannot leave'}), 400
+    team.update({'members': firestore.ArrayRemove([request.user_id]),
+                 f'member_roles.{request.user_id}': firestore.DELETE_FIELD,
+                 f'member_joined.{request.user_id}': firestore.DELETE_FIELD})
+    revoke_sockets([request.user_id])
+    return jsonify({'success': True})
+
 
 @app.route('/api/teams/<team_id>/join', methods=['POST'])
 @require_auth
@@ -3449,6 +3264,13 @@ def join_team(team_id):
         
         team_data = team_doc.to_dict()
         
+        company_id = team_data.get('company_id')
+        if not company_id or company_id != request.company_id:
+            return jsonify({'error': 'Team not available'}), 403
+        company = db.collection('companies').document(company_id).get().to_dict() or {}
+        if user_id not in company.get('members', []):
+            return jsonify({'error': 'Company membership required'}), 403
+
         # Check if already a member
         if user_id in team_data.get('members', []):
             return jsonify({'error': 'Already a team member'}), 400
@@ -3457,8 +3279,8 @@ def join_team(team_id):
         team_ref.update({
             'members': firestore.ArrayUnion([user_id]),
             f'member_roles.{user_id}': 'DEVELOPER',
-            f'member_joined.{user_id}': datetime.utcnow().isoformat(),
-            'updated_at': datetime.utcnow().isoformat()
+            f'member_joined.{user_id}': utc_now().isoformat(),
+            'updated_at': utc_now().isoformat()
         })
         
         return jsonify({
@@ -3485,14 +3307,14 @@ def get_analytics_dashboard():
             return jsonify({'error': 'team_id is required'}), 400
         
         # Get last 30 days of data
-        end_date = datetime.utcnow()
+        end_date = utc_now()
         start_date = end_date - timedelta(days=30)
         
         # EXISTING FEATURE: User activity metrics
         activity_ref = db.collection('user_analytics')
-        activity_query = activity_ref.where('team_id', '==', team_id)\
-                                   .where('company_id', '==', company_id)\
-                                   .where('timestamp', '>=', start_date.isoformat())
+        activity_query = activity_ref.where(filter=FieldFilter('team_id', '==', team_id))\
+                                   .where(filter=FieldFilter('company_id', '==', company_id))\
+                                   .where(filter=FieldFilter('timestamp', '>=', start_date.isoformat()))
         
         activities = list(activity_query.stream())
         
@@ -3504,9 +3326,9 @@ def get_analytics_dashboard():
         
         # EXISTING FEATURE: Sprint velocity data
         sprints_ref = db.collection('sprints')
-        completed_sprints = sprints_ref.where('team_id', '==', team_id)\
-                                     .where('company_id', '==', company_id)\
-                                     .where('status', '==', 'completed')\
+        completed_sprints = sprints_ref.where(filter=FieldFilter('team_id', '==', team_id))\
+                                     .where(filter=FieldFilter('company_id', '==', company_id))\
+                                     .where(filter=FieldFilter('status', '==', 'completed'))\
                                      .order_by('completed_at', direction=firestore.Query.DESCENDING)\
                                      .limit(10)
         
@@ -3523,9 +3345,9 @@ def get_analytics_dashboard():
         
         # EXISTING FEATURE: Blocker analysis from recent standups
         standups_ref = db.collection('standups')
-        recent_standups_query = standups_ref.where('team_id', '==', team_id)\
-                                           .where('company_id', '==', company_id)\
-                                           .where('date', '>=', start_date.strftime('%Y-%m-%d'))
+        recent_standups_query = standups_ref.where(filter=FieldFilter('team_id', '==', team_id))\
+                                           .where(filter=FieldFilter('company_id', '==', company_id))\
+                                           .where(filter=FieldFilter('date', '>=', start_date.strftime('%Y-%m-%d')))
         
         blocker_stats = {'total_standups': 0, 'with_blockers': 0, 'high_severity': 0}
         recent_standups_list = list(recent_standups_query.stream())
@@ -3558,17 +3380,22 @@ def get_analytics_dashboard():
                 active_members.add(user_id)
                 standup_members.add(user_id)
 
-        # Check task completion
-        tasks_ref = db.collection('tasks')
-        completed_tasks_query = tasks_ref.where('company_id', '==', company_id)\
-                                        .where('status', '==', 'done')\
-                                        .where('updated_at', '>=', start_date.isoformat())
-
-        for task in completed_tasks_query.stream():
-            task_data = task.to_dict()
-            created_by = task_data.get('created_by')
-            if created_by in team_members:
-                active_members.add(created_by)
+        active_members.intersection_update(team_members)
+        standup_members.intersection_update(team_members)
+        lead_times = []
+        completed_count = 0
+        for sprint in db.collection('sprints').where(filter=FieldFilter('team_id', '==', team_id)).stream():
+            for doc in sprint_tasks(sprint.id):
+                task = doc.to_dict()
+                completed = as_utc(task.get('completed_at') or task.get('updated_at'))
+                if task.get('status') != 'done' or not completed or completed.date() < start_date.date():
+                    continue
+                completed_count += 1
+                if task.get('created_by') in team_members:
+                    active_members.add(task['created_by'])
+                created = as_utc(task.get('created_at'))
+                if created and completed >= created:
+                    lead_times.append((completed - created).total_seconds() / 86400)
 
         participation_rate = (len(active_members) / total_members * 100) if total_members > 0 else 0
         standup_consistency = (len(standup_members) / total_members * 100) if total_members > 0 else 0
@@ -3596,66 +3423,15 @@ def get_analytics_dashboard():
                     'negative_pct': round(data['negative'] / data['total'] * 100, 1)
                 })
 
-        # NEW FEATURE: Lead Time for Tasks
-        lead_times = []
-        tasks_with_dates = tasks_ref.where('company_id', '==', company_id)\
-                                   .where('status', '==', 'done')\
-                                   .where('updated_at', '>=', start_date.isoformat())
-
-        for task in tasks_with_dates.stream():
-            task_data = task.to_dict()
-            created_at = task_data.get('created_at')
-            updated_at = task_data.get('updated_at')
-            
-            if created_at and updated_at:
-                try:
-                    created = datetime.fromisoformat(created_at.replace('Z', '+00:00'))
-                    completed = datetime.fromisoformat(updated_at.replace('Z', '+00:00'))
-                    lead_time_days = (completed - created).days
-                    if lead_time_days >= 0:
-                        lead_times.append(lead_time_days)
-                except:
-                    continue
-
-        avg_lead_time = sum(lead_times) / len(lead_times) if lead_times else 0
-
-        # NEW FEATURE: Blocker Resolution Time (simplified)
-        blocker_resolution_times = []
-        user_blocker_history = defaultdict(list)
-        
-        # Group standups by user and date
-        for standup in recent_standups_list:
-            standup_data = standup.to_dict()
-            user_id = standup_data.get('user_id')
-            date = standup_data.get('date')
-            has_blockers = standup_data.get('blocker_analysis', {}).get('has_blockers', False)
-            
-            if user_id and date:
-                user_blocker_history[user_id].append({
-                    'date': date,
-                    'has_blockers': has_blockers
-                })
-        
-        # Calculate resolution times
-        for user_id, history in user_blocker_history.items():
-            history.sort(key=lambda x: x['date'])
-            blocker_start = None
-            
-            for entry in history:
-                if entry['has_blockers'] and blocker_start is None:
-                    blocker_start = entry['date']
-                elif not entry['has_blockers'] and blocker_start is not None:
-                    try:
-                        start_date_obj = datetime.strptime(blocker_start, '%Y-%m-%d')
-                        end_date_obj = datetime.strptime(entry['date'], '%Y-%m-%d')
-                        resolution_days = (end_date_obj - start_date_obj).days
-                        if resolution_days > 0:
-                            blocker_resolution_times.append(resolution_days)
-                    except:
-                        pass
-                    blocker_start = None
-        
-        avg_blocker_resolution = sum(blocker_resolution_times) / len(blocker_resolution_times) if blocker_resolution_times else 0
+        avg_lead_time = sum(lead_times) / len(lead_times) if lead_times else None
+        resolution_days = []
+        for doc in db.collection('blockers').where(filter=FieldFilter('team_id', '==', team_id)).stream():
+            blocker = doc.to_dict()
+            resolved = as_utc(blocker.get('resolved_at'))
+            created = as_utc(blocker.get('created_at'))
+            if created and resolved and resolved >= created and resolved.date() >= start_date.date():
+                resolution_days.append((resolved - created).total_seconds() / 86400)
+        avg_blocker_resolution = sum(resolution_days) / len(resolution_days) if resolution_days else None
 
         return jsonify({
             'success': True,
@@ -3676,10 +3452,10 @@ def get_analytics_dashboard():
                 },
                 'sentiment_trend': sentiment_trend,
                 'performance_metrics': {
-                    'avg_lead_time_days': round(avg_lead_time, 1),
-                    'tasks_completed': len(lead_times),
-                    'avg_blocker_resolution_days': round(avg_blocker_resolution, 1),
-                    'blockers_resolved': len(blocker_resolution_times)
+                    'avg_lead_time_days': round(avg_lead_time, 1) if avg_lead_time is not None else None,
+                    'tasks_completed': completed_count,
+                    'avg_blocker_resolution_days': round(avg_blocker_resolution, 1) if avg_blocker_resolution is not None else None,
+                    'blockers_resolved': len(resolution_days)
                 },
                 'date_range': {
                     'start': start_date.strftime('%Y-%m-%d'),
